@@ -58,7 +58,6 @@ html[data-input-modality="keyboard"] .composer-field { transition-duration: 0ms 
 /* 行高会吃掉上下各约 4px，左右补足后视觉上与上下等距 */
 .chat-message-bubble { max-width: 100%; padding: var(--space-2) var(--space-3); border-radius: calc(var(--radius) * 1.05); color: var(--text-primary); font-size: var(--font-body); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-message-bubble-self { background: var(--self-bubble-bg); color: var(--self-bubble-foreground); border-top-right-radius: calc(var(--radius) * .2); }
-.chat-message-bubble-self ::selection { background: var(--self-bubble-selection-bg); color: #ffffff; text-shadow: none; }
 .chat-message-bubble-other { background: var(--other-bubble-bg); border-top-left-radius: calc(var(--radius) * .2); }
 .chat-message-time { flex: 0 0 auto; align-self: flex-start; white-space: nowrap; padding-top: calc(var(--size-unit) * .5); color: var(--text-secondary); font-size: var(--font-caption); font-variant-numeric: tabular-nums; opacity: 0; transition: opacity var(--motion-duration) ease; }
 .chat-message-row[data-self="false"] .chat-message-time { margin-top: calc(var(--font-body) * 1.4 + var(--space-1)); padding-top: 0; }
@@ -192,7 +191,8 @@ html[data-input-modality="keyboard"] :is(.chat-search-locate, .group-info-drawer
   color: var(--text-primary);
   pointer-events: none;
 }
-.composer-input { position: relative; z-index: 0; }
+/* 提及高亮层不能盖住原生文本选区。 */
+.composer-input { position: relative; z-index: 2; }
 /* 只有正文里真的出现提及时才切到「高亮层显示文字」的模式：
    平时仍用原生文本，中文输入法组词不会出现看不见的候选字。 */
 .composer-input-rich .composer-input { color: transparent; caret-color: var(--text-primary); }

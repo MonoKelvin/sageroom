@@ -181,7 +181,33 @@ describe("消息撤回菜单与系统 Tag", () => {
   })
 })
 
-describe("消息复制反馈", () => {
+describe("消息复制", () => {
+  it("记住右键打开时的选区，选区随后清除仍只复制选中文字", async () => {
+    const { user, container } = mount()
+    const text = screen.getByText("消息正文 1").firstChild!
+    const selection = window.getSelection()!
+    selection.setBaseAndExtent(text, 4, text, 2)
+    expect(fireEvent.mouseDown(text.parentElement!, { button: 2 })).toBe(false)
+    await openMessageMenu(container)
+    selection.removeAllRanges()
+    await user.click(screen.getByRole("menuitem", { name: "复制" }))
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith("正文")
+
+    await openMessageMenu(container)
+    await user.click(screen.getByRole("menuitem", { name: "复制" }))
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith("消息正文 1")
+  })
+
+  it("另一个气泡的选区不影响当前消息的复制", async () => {
+    const { user, container } = mount(propsFor([recent(1), recent(2)]))
+    const text = screen.getByText("消息正文 2").firstChild!
+    const selection = window.getSelection()!
+    selection.setBaseAndExtent(text, 0, text, 2)
+    await openMessageMenu(container)
+    await user.click(screen.getByRole("menuitem", { name: "复制" }))
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("消息正文 1")
+  })
+
   it("仅复制到剪贴板，不显示已复制文字或成功 Toast", async () => {
     const { user, container } = mount()
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined)

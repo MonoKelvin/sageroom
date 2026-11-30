@@ -1,65 +1,38 @@
 import { act, render, screen } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { inboxConversation, inboxSummary } from "@/features/chat/chat.test-fixtures"
+import { inboxConversation, inboxSummary, snapshot } from "@/features/chat/chat.test-fixtures"
 import { ipc } from "@/app/ipc"
 import { TrayPopup } from "./TrayPopup"
 
-vi.mock("@/app/ipc", () => ({
-  ipc: { snapshot: vi.fn(), getInbox: vi.fn(), trayOpenMain: vi.fn() },
-  isDesktopEnvironment: () => true,
-}))
+vi.mock("@/app/ipc", () => ({ ipc: { trayOpenMain: vi.fn() } }))
 vi.mock("@/app/useAppearance", () => ({ useAppearance: () => {} }))
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn(async () => {}), emitTo: vi.fn(async () => {}) }))
 
 describe("托盘面板数据加载", () => {
   beforeEach(() => {
-    delete window.__TRAY_SUMMARY__
-    delete window.__TRAY_GENERATION__
-    vi.mocked(ipc.snapshot).mockReset()
-    vi.mocked(ipc.getInbox).mockReset()
-    vi.mocked(ipc.trayOpenMain).mockReset()
+    delete window.__TRAY_DATA__
+    vi.mocked(ipc.trayOpenMain).mockReset().mockResolvedValue({ opened: true })
   })
 
-  it("Rust 注入的汇总直接显示，IPC 失败也不卡在正在读取", async () => {
-    vi.mocked(ipc.snapshot).mockRejectedValue(new Error("permission denied"))
-    vi.mocked(ipc.getInbox).mockRejectedValue(new Error("permission denied"))
+  it("首帧显示 Rust 注入的未读会话并隐藏已读会话", () => {
+    window.__TRAY_DATA__ = {
+      generation: "gen-from-rust",
+      appearance: snapshot().appearance,
+      summary: inboxSummary([
+        inboxConversation({ id: "unread", unread_count: 3, latest_preview: "今晚打游戏" }),
+        inboxConversation({ id: "read", unread_count: 0, latest_preview: "已经读过" }),
+      ]),
+    }
     render(<TrayPopup />)
-
-    const summary = inboxSummary([inboxConversation({
-      unread_count: 3,
-      latest_sender: "墨",
-      latest_preview: "今晚打游戏",
-      latest_at: Date.now(),
-    })])
-    act(() => {
-      window.dispatchEvent(new CustomEvent("sageroom-tray-summary-dom", { detail: summary }))
-    })
-
-    expect(await screen.findByText(/今晚打游戏/)).toBeInTheDocument()
-    expect(screen.queryByText("正在读取…")).not.toBeInTheDocument()
+    expect(screen.getByText(/今晚打游戏/)).toBeInTheDocument()
+    expect(screen.queryByText(/已经读过/)).not.toBeInTheDocument()
   })
 
-  it("已有全局变量时首帧即可显示，不再等待事件注册", async () => {
-    vi.mocked(ipc.snapshot).mockRejectedValue(new Error("permission denied"))
-    window.__TRAY_SUMMARY__ = inboxSummary([inboxConversation({
-      unread_count: 1,
-      latest_sender: "云",
-      latest_preview: "新消息内容",
-      latest_at: Date.now(),
-    })])
-    render(<TrayPopup />)
-    expect(await screen.findByText(/新消息内容/)).toBeInTheDocument()
-  })
-
-  it("点击会话用 Rust 注入的 generation 唤回主窗口，不等 snapshot IPC", async () => {
-    vi.mocked(ipc.snapshot).mockRejectedValue(new Error("permission denied"))
-    window.__TRAY_GENERATION__ = "gen-from-rust"
-    window.__TRAY_SUMMARY__ = inboxSummary([inboxConversation({
-      id: "room-click",
-      unread_count: 1,
-      latest_seq: "7",
-      latest_at: Date.now(),
-    })])
+  it("点击会话用 Rust 注入的世代和消息序号唤回主窗口", async () => {
+    window.__TRAY_DATA__ = {
+      generation: "gen-from-rust",
+      appearance: snapshot().appearance,
+      summary: inboxSummary([inboxConversation({ id: "room-click", unread_count: 1, latest_seq: "7" })]),
+    }
     render(<TrayPopup />)
     await act(async () => { screen.getByRole("button").click() })
     expect(ipc.trayOpenMain).toHaveBeenCalledWith({
@@ -69,10 +42,15 @@ describe("托盘面板数据加载", () => {
     })
   })
 
-  it("读取失败时显示原因与重试，不再永久停在正在读取", async () => {
-    vi.mocked(ipc.snapshot).mockRejectedValue(new Error("permission denied"))
+  it("打开失败时显示原因", async () => {
+    vi.mocked(ipc.trayOpenMain).mockRejectedValueOnce(new Error("permission denied"))
+    window.__TRAY_DATA__ = {
+      generation: "gen-from-rust",
+      appearance: snapshot().appearance,
+      summary: inboxSummary([inboxConversation({ unread_count: 1 })]),
+    }
     render(<TrayPopup />)
-    expect(await screen.findByText(/读取失败/)).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument()
+    await act(async () => { screen.getByRole("button").click() })
+    expect(screen.getByRole("alert")).toHaveTextContent("permission denied")
   })
 })

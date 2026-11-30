@@ -74,6 +74,8 @@ Sageroom 是一个桌面聊天应用。打开它，里面有一个群聊，群�
 
 目前只提供 Windows 安装包。
 
+**低内存模式**：彻底退出 Sageroom 后，用 `Sageroom.exe --low-memory` 启动。该模式关闭 WebView2 硬件加速，内存占用更低，但滚动和动画可能不如默认模式流畅。
+
 ## 数据存在哪
 
 - 聊天记录、设置、附件：`%LOCALAPPDATA%\app.sageroom.desktop`

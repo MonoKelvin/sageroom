@@ -90,8 +90,8 @@ commands.allow = ["attachment_pick", "attachment_paste", "attachment_read", "att
 
 [[permission]]
 identifier = "clipboard-read"
-description = "读取系统剪贴板纯文本，用于输入框粘贴"
-commands.allow = ["clipboard_read_text"]
+description = "读取系统剪贴板文本或图片，用于输入框粘贴"
+commands.allow = ["clipboard_read"]
 
 [[permission]]
 identifier = "inbox-read"

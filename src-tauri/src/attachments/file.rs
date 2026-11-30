@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// 单个图片上限。超过就要求用户压缩后再发。
-const IMAGE_LIMIT: u64 = 12 * 1024 * 1024;
+pub(crate) const IMAGE_LIMIT: u64 = 12 * 1024 * 1024;
 /// 单个文件上限，与 `schema.sql` 里 `byte_size` 的 CHECK 保持一致。
 const FILE_LIMIT: u64 = 25 * 1024 * 1024;
 /// 附件目录整体预算，超出后拒绝新上传。

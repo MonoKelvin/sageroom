@@ -1,4 +1,4 @@
-import type { ComponentType } from "react"
+import { lazy, type ComponentType } from "react"
 import {
   IconMessageCircle,
   IconMessageCircleFilled,
@@ -11,11 +11,12 @@ import {
   type TablerIcon,
 } from "@tabler/icons-react"
 import { ChatView } from "@/features/chat/ChatView"
-import { AgentsPage } from "@/features/agents/AgentsPage"
-import { SettingsPage } from "@/features/settings/SettingsPage"
-import { UserPage } from "@/features/user/UserPage"
 import type { useChatSession } from "@/features/chat/useChatSession"
 import type { InboxApi } from "@/features/chat/useInbox"
+
+const AgentsPage = lazy(() => import("@/features/agents/AgentsPage").then(({ AgentsPage }) => ({ default: AgentsPage })))
+const SettingsPage = lazy(() => import("@/features/settings/SettingsPage").then(({ SettingsPage }) => ({ default: SettingsPage })))
+const UserPage = lazy(() => import("@/features/user/UserPage").then(({ UserPage }) => ({ default: UserPage })))
 
 export type PageId = "chat" | "agents" | "settings" | "user"
 

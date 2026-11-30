@@ -574,26 +574,26 @@ export function MessageComposer({ active = true, dataGenerationId, disabled, par
 
   async function pasteAtSelection() {
     const target = selection ?? { start: draft.length, end: draft.length }
-    // 优先原生剪贴板：WebView2 的 navigator.clipboard.readText 需要额外授权，常被拒绝
-    let text: string
+    const revision = draftRevision.current
     try {
-      text = await ipc.readClipboardText()
-    } catch (nativeError) {
-      try {
-        text = await navigator.clipboard.readText()
-      } catch {
-        setError(nativeError instanceof Error ? nativeError.message : "无法读取剪贴板，请检查系统权限。")
+      const content = await ipc.readClipboard()
+      if (!content || !alive.current || currentGeneration.current !== dataGenerationId) return
+      if (content.kind === "image") {
+        await uploadBlobs([{ name: "粘贴的图片.png", data: content.data_base64 }])
         return
       }
+      if (!content.text || draftRevision.current !== revision) return
+      const text = content.text.replace(/\r\n?/g, "\n")
+      editIntent()
+      const next = draft.slice(0, target.start) + text + draft.slice(target.end)
+      const after = target.start + text.length
+      setDraft(next)
+      setSelection({ start: after, end: after })
+      setCaret(after)
+      requestAnimationFrame(() => focusInput({ start: after, end: after }))
+    } catch (cause) {
+      if (alive.current) setError(errorMessage(cause))
     }
-    if (!text) return
-    editIntent()
-    const next = draft.slice(0, target.start) + text + draft.slice(target.end)
-    const after = target.start + text.length
-    setDraft(next)
-    setSelection({ start: after, end: after })
-    setCaret(after)
-    requestAnimationFrame(() => focusInput({ start: after, end: after }))
   }
 
   function selectAll() {

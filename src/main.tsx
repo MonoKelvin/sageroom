@@ -2,10 +2,6 @@ import React from "react"
 import ReactDOM from "react-dom/client"
 import { isTauri } from "@tauri-apps/api/core"
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { TooltipProvider } from "@/components/ui/tooltip"
-import { ToastProvider } from "@/components/ui/toast"
-import { AppShell } from "@/app/AppShell"
-import { TrayPopup } from "@/features/tray/TrayPopup"
 import { suppressNativeContextMenu } from "@/app/native-context-menu"
 import { suppressFileDrop } from "@/app/file-drop-guard"
 import "./index.css"
@@ -28,12 +24,9 @@ suppressNativeContextMenu()
 // 允许文本拖放的同时，阻止拖入文件导致 WebView2 导航离开应用。
 suppressFileDrop()
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    {trayPopup ? <TrayPopup /> : <ToastProvider>
-      <TooltipProvider>
-        <AppShell />
-      </TooltipProvider>
-    </ToastProvider>}
-  </React.StrictMode>,
-)
+const root = ReactDOM.createRoot(document.getElementById("root")!)
+const page = trayPopup
+  ? import("@/features/tray/TrayPopup").then(({ TrayPopup }) => <TrayPopup />)
+  : import("@/app/AppShell").then(({ AppShell }) => <AppShell />)
+
+void page.then((content) => root.render(<React.StrictMode>{content}</React.StrictMode>))

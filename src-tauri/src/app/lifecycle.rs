@@ -223,6 +223,30 @@ pub fn handle_close_request(app: &AppHandle) {
     });
 }
 
+#[cfg(windows)]
+pub fn set_webview_memory_target(window: &tauri::WebviewWindow, focused: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |webview| {
+        // 低内存模式不暂停脚本，主窗口仍能同步托盘未读和完成退出确认。
+        unsafe {
+            if let Ok(view) = webview.controller().CoreWebView2()
+                && let Ok(view) = view.cast::<ICoreWebView2_19>()
+            {
+                let _ = view.SetMemoryUsageTargetLevel(if focused {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                });
+            }
+        }
+    });
+}
+
 pub fn show_main(app: &AppHandle) -> bool {
     let Some(window) = app.get_webview_window("main") else {
         eprintln!("无法还原主窗口：main 窗口不存在。");

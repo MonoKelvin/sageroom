@@ -91,119 +91,18 @@ import type {
   AttachmentDiscardRequest,
   AttachmentDiscardResult,
 } from "@/contracts/generated"
-import {
-  validateAppSnapshotRequest,
-  validateAppSnapshotResponse,
-  validateRoomSaveRequest,
-  validateRoomSaveResponse,
-  validateAppearanceSaveRequest,
-  validateAppearanceSaveResponse,
-  validateCancelSearchRequest,
-  validateCancelSearchResponse,
-  validateChatListRequest,
-  validateChatListResponse,
-  validateChatRecallRequest,
-  validateChatRecallResponse,
-  validateChatResolveQuotesRequest,
-  validateChatResolveQuotesResponse,
-  validateChatSearchRequest,
-  validateChatSearchResponse,
-  validateChatSendRequest,
-  validateChatSendResponse,
-  validateDomainEvent,
-  validateExitRequest,
-  validateExitResponse,
-  validateExitReadyRequest,
-  validateExitReadyResponse,
-  validateAppLifecycleEvent,
-  validateGlobalConfigurationGetRequest,
-  validateGlobalConfigurationGetResponse,
-  validateGlobalConfigurationSaveRequest,
-  validateGlobalConfigurationSaveResponse,
-  validateInboxGetRequest,
-  validateInboxGetResponse,
-  validateInboxMarkReadRequest,
-  validateInboxMarkReadResponse,
-  validateInboxMuteRequest,
-  validateInboxMuteResponse,
-  validateTraySyncRequest,
-  validateUiPreferencesGetRequest,
-  validateDataDirectoryPickResponse,
-  validateOpenExternalLinkResponse,
-  validateDataDirectoryMigrateRequest,
-  validateDataDirectoryMigrateResponse,
-  validateDataDirectoryResetResponse,
-  validateUiPreferencesGetResponse,
-  validateUiPreferencesSaveRequest,
-  validateUiPreferencesSaveResponse,
-  validateTraySyncResponse,
-  validateTrayOpenRequest,
-  validateTrayOpenResponse,
-  validateChatOpenRequest,
-  validateChatOpenResponse,
-  validateAutostartRequest,
-  validateAutostartStatusResponse,
-  validateAutostartSetRequest,
-  validateAutostartSetResponse,
-  validateNewsConfigurationGetRequest,
-  validateNewsConfigurationGetResponse,
-  validateNewsConfigurationSaveRequest,
-  validateNewsConfigurationSaveResponse,
-  validateNewsPreviewRequest,
-  validateNewsPreviewResponse,
-  validateNewsSecretStatusRequest,
-  validateNewsSecretStatusResponse,
-  validateNewsSecretSetRequest,
-  validateNewsSecretSetResponse,
-  validateAgentListRequest,
-  validateAgentListResponse,
-  validateAgentSaveRequest,
-  validateAgentDeleteRequest,
-  validateAgentDeleteResponse,
-  validateAgentSaveResponse,
-  validateAgentRuntimeControlRequest,
-  validateAgentRuntimeControlResponse,
-  validateUserProfileGetRequest,
-  validateUserProfileGetResponse,
-  validateUserProfileSaveRequest,
-  validateUserProfileSaveResponse,
-  validateSecretSetRequest,
-  validateSecretSetResponse,
-  validateSecretStatusRequest,
-  validateSecretStatusResponse,
-  validateModelProfileTestRequest,
-  validateModelProfileTestResponse,
-  validateModelListRequest,
-  validateModelListResponse,
-  validateExperienceAgentRequest,
-  validateExperienceListResponse,
-  validateExperienceAddRequest,
-  validateExperienceUpdateRequest,
-  validateExperienceUpdateResponse,
-  validateExperienceAddResponse,
-  validateExperienceDeleteRequest,
-  validateExperienceDeleteResponse,
-  validateExperiencePruneRequest,
-  validateExperiencePruneResponse,
-  validateDevelopmentModelImportRequest,
-  validateDevelopmentModelImportResponse,
-  validateAvatarImportRequest,
-  validateAvatarImportResponse,
-  validateAvatarReadRequest,
-  validateAvatarReadResponse,
-  validateAttachmentImportRequest,
-  validateAttachmentPickResponse,
-  validateAttachmentPasteRequest,
-  validateAttachmentPasteResponse,
-  validateAttachmentReadRequest,
-  validateAttachmentReadResponse,
-  validateAttachmentOpenRequest,
-  validateAttachmentOpenResponse,
-  validateAttachmentDiscardRequest,
-  validateAttachmentDiscardResponse,
-} from "@/contracts/generated/validators.js"
 
 type Validator = (value: unknown) => boolean
+type ValidatorName = keyof typeof import("@/contracts/generated/validators.js")
+type Validation = Validator | ValidatorName
+type ClipboardContent = { kind: "text"; text: string } | { kind: "image"; data_base64: string }
+const validatorModules = import.meta.glob<Record<ValidatorName, Validator>>("../contracts/generated/validators/validate*.js")
+
+async function loadValidator(validation: Validation): Promise<Validator> {
+  if (typeof validation === "function") return validation
+  const module = await validatorModules[`../contracts/generated/validators/${validation}.js`]()
+  return module[validation]
+}
 
 export class IpcError extends Error {
   public readonly detail: AppError
@@ -239,13 +138,14 @@ const acceptAny: Validator = (value) => value !== undefined
 async function request<Input, Data>(
   command: string,
   input: Input,
-  validateInput: Validator,
-  validateOutput: Validator,
+  validateInput: Validation,
+  validateOutput: Validation,
 ): Promise<Data> {
   if (!isDesktopEnvironment()) {
     throw clientError("请在 Sageroom 桌面应用中使用聊天。", "CAPABILITY_UNSUPPORTED")
   }
-  if (!validateInput(input)) {
+  const [checkInput, checkOutput] = await Promise.all([loadValidator(validateInput), loadValidator(validateOutput)])
+  if (!checkInput(input)) {
     throw clientError("请求不符合当前数据合同，请重新加载。", "INVALID_INPUT")
   }
   let output: unknown
@@ -257,7 +157,7 @@ async function request<Input, Data>(
     const detail = cause instanceof Error ? cause.message : String(cause)
     throw clientError(`无法连接本地应用：${detail.slice(0, 160)}。请重新加载或重新打开 Sageroom。`)
   }
-  if (!validateOutput(output)) {
+  if (!checkOutput(output)) {
     throw clientError("应用返回的数据不符合当前合同，请重新加载并保留追踪 ID。")
   }
   const response = output as ApiResponse<Data>
@@ -267,133 +167,135 @@ async function request<Input, Data>(
 
 export const ipc = {
   snapshot: (input: AppSnapshotRequest): Promise<AppSnapshot> =>
-    request("app_get_snapshot", input, validateAppSnapshotRequest, validateAppSnapshotResponse),
+    request("app_get_snapshot", input, "validateAppSnapshotRequest", "validateAppSnapshotResponse"),
   list: (input: ChatListRequest): Promise<MessagePage> =>
-    request("chat_list", input, validateChatListRequest, validateChatListResponse),
+    request("chat_list", input, "validateChatListRequest", "validateChatListResponse"),
   send: (input: ChatSendRequest): Promise<ChatSendResult> =>
-    request("chat_send", input, validateChatSendRequest, validateChatSendResponse),
+    request("chat_send", input, "validateChatSendRequest", "validateChatSendResponse"),
   recall: (input: ChatRecallRequest): Promise<ChatRecallResult> =>
-    request("chat_recall", input, validateChatRecallRequest, validateChatRecallResponse),
+    request("chat_recall", input, "validateChatRecallRequest", "validateChatRecallResponse"),
   resolveQuotes: (input: ChatResolveQuotesRequest): Promise<ChatMessage[]> =>
-    request("chat_resolve_quotes", input, validateChatResolveQuotesRequest, validateChatResolveQuotesResponse),
+    request("chat_resolve_quotes", input, "validateChatResolveQuotesRequest", "validateChatResolveQuotesResponse"),
   search: (input: ChatSearchRequest): Promise<SearchPage> =>
-    request("chat_search", input, validateChatSearchRequest, validateChatSearchResponse),
+    request("chat_search", input, "validateChatSearchRequest", "validateChatSearchResponse"),
   cancelSearch: (input: CancelSearchRequest): Promise<CancelSearchResult> =>
-    request("cancel_search", input, validateCancelSearchRequest, validateCancelSearchResponse),
+    request("cancel_search", input, "validateCancelSearchRequest", "validateCancelSearchResponse"),
   saveRoom: (input: RoomSaveRequest): Promise<Room> =>
-    request("room_save", input, validateRoomSaveRequest, validateRoomSaveResponse),
+    request("room_save", input, "validateRoomSaveRequest", "validateRoomSaveResponse"),
   saveAppearance: (input: AppearanceSaveRequest): Promise<Appearance> =>
-    request("appearance_save", input, validateAppearanceSaveRequest, validateAppearanceSaveResponse),
+    request("appearance_save", input, "validateAppearanceSaveRequest", "validateAppearanceSaveResponse"),
   getGlobalConfiguration: (input: GlobalConfigurationGetRequest): Promise<GlobalConfiguration> =>
-    request("global_configuration_get", input, validateGlobalConfigurationGetRequest, validateGlobalConfigurationGetResponse),
+    request("global_configuration_get", input, "validateGlobalConfigurationGetRequest", "validateGlobalConfigurationGetResponse"),
   saveGlobalConfiguration: (input: GlobalConfigurationSaveRequest): Promise<GlobalConfiguration> =>
-    request("global_configuration_save", input, validateGlobalConfigurationSaveRequest, validateGlobalConfigurationSaveResponse),
+    request("global_configuration_save", input, "validateGlobalConfigurationSaveRequest", "validateGlobalConfigurationSaveResponse"),
   openExternalLink: (url: string): Promise<void> =>
-    request("open_external_link", { url }, acceptAny, validateOpenExternalLinkResponse),
+    request("open_external_link", { url }, acceptAny, "validateOpenExternalLinkResponse"),
   pickDataDirectory: (): Promise<string | null> =>
-    request("data_directory_pick", {}, acceptAny, validateDataDirectoryPickResponse),
+    request("data_directory_pick", {}, acceptAny, "validateDataDirectoryPickResponse"),
   migrateDataDirectory: (input: DataDirectoryMigrateRequest): Promise<void> =>
-    request("data_directory_migrate", input, validateDataDirectoryMigrateRequest, validateDataDirectoryMigrateResponse),
+    request("data_directory_migrate", input, "validateDataDirectoryMigrateRequest", "validateDataDirectoryMigrateResponse"),
   resetDataDirectory: (): Promise<void> =>
-    request("data_directory_reset", {}, acceptAny, validateDataDirectoryResetResponse),
+    request("data_directory_reset", {}, acceptAny, "validateDataDirectoryResetResponse"),
   getUiPreferences: (input: UiPreferencesGetRequest): Promise<UiPreferences> =>
-    request("ui_preferences_get", input, validateUiPreferencesGetRequest, validateUiPreferencesGetResponse),
+    request("ui_preferences_get", input, "validateUiPreferencesGetRequest", "validateUiPreferencesGetResponse"),
   saveUiPreferences: (input: UiPreferencesSaveRequest): Promise<void> =>
-    request("ui_preferences_save", input, validateUiPreferencesSaveRequest, validateUiPreferencesSaveResponse),
+    request("ui_preferences_save", input, "validateUiPreferencesSaveRequest", "validateUiPreferencesSaveResponse"),
   traySync: (input: TraySyncRequest): Promise<TraySyncState> =>
-    request("tray_sync", input, validateTraySyncRequest, validateTraySyncResponse),
+    request("tray_sync", input, "validateTraySyncRequest", "validateTraySyncResponse"),
   trayOpenMain: (input: TrayOpenRequest): Promise<TrayOpenResult> =>
-    request("tray_open_main", input, validateTrayOpenRequest, validateTrayOpenResponse),
+    request("tray_open_main", input, "validateTrayOpenRequest", "validateTrayOpenResponse"),
   consumeChatOpen: (input: ChatOpenRequest): Promise<ChatOpenState> =>
-    request("consume_chat_open", input, validateChatOpenRequest, validateChatOpenResponse),
+    request("consume_chat_open", input, "validateChatOpenRequest", "validateChatOpenResponse"),
   autostartStatus: (input: AutostartRequest): Promise<AutostartState> =>
-    request("autostart_status", input, validateAutostartRequest, validateAutostartStatusResponse),
+    request("autostart_status", input, "validateAutostartRequest", "validateAutostartStatusResponse"),
   autostartSet: (input: AutostartSetRequest): Promise<AutostartState> =>
-    request("autostart_set", input, validateAutostartSetRequest, validateAutostartSetResponse),
+    request("autostart_set", input, "validateAutostartSetRequest", "validateAutostartSetResponse"),
   getInbox: (input: InboxGetRequest): Promise<InboxSummary> =>
-    request("inbox_get", input, validateInboxGetRequest, validateInboxGetResponse),
+    request("inbox_get", input, "validateInboxGetRequest", "validateInboxGetResponse"),
   markInboxRead: (input: InboxMarkReadRequest): Promise<InboxSummary> =>
-    request("inbox_mark_read", input, validateInboxMarkReadRequest, validateInboxMarkReadResponse),
+    request("inbox_mark_read", input, "validateInboxMarkReadRequest", "validateInboxMarkReadResponse"),
   setInboxMuted: (input: InboxMuteRequest): Promise<InboxSummary> =>
-    request("inbox_set_muted", input, validateInboxMuteRequest, validateInboxMuteResponse),
+    request("inbox_set_muted", input, "validateInboxMuteRequest", "validateInboxMuteResponse"),
   getNewsConfiguration: (input: NewsConfigurationGetRequest): Promise<NewsConfigurationState> =>
-    request("news_configuration_get", input, validateNewsConfigurationGetRequest, validateNewsConfigurationGetResponse),
+    request("news_configuration_get", input, "validateNewsConfigurationGetRequest", "validateNewsConfigurationGetResponse"),
   saveNewsConfiguration: (input: NewsConfigurationSaveRequest): Promise<NewsConfigurationState> =>
-    request("news_configuration_save", input, validateNewsConfigurationSaveRequest, validateNewsConfigurationSaveResponse),
+    request("news_configuration_save", input, "validateNewsConfigurationSaveRequest", "validateNewsConfigurationSaveResponse"),
   newsSecretStatus: (input: NewsSecretStatusRequest): Promise<NewsSecretStatus> =>
-    request("news_secret_status", input, validateNewsSecretStatusRequest, validateNewsSecretStatusResponse),
+    request("news_secret_status", input, "validateNewsSecretStatusRequest", "validateNewsSecretStatusResponse"),
   setNewsSecret: (input: NewsSecretSetRequest): Promise<NewsSecretStatus> =>
-    request("news_secret_set", input, validateNewsSecretSetRequest, validateNewsSecretSetResponse),
+    request("news_secret_set", input, "validateNewsSecretSetRequest", "validateNewsSecretSetResponse"),
   previewNews: (input: NewsPreviewRequest): Promise<NewsPreviewResponse> =>
-    request("news_preview", input, validateNewsPreviewRequest, validateNewsPreviewResponse),
+    request("news_preview", input, "validateNewsPreviewRequest", "validateNewsPreviewResponse"),
   listAgents: (input: AgentListRequest): Promise<AgentConfiguration[]> =>
-    request("agent_list", input, validateAgentListRequest, validateAgentListResponse),
+    request("agent_list", input, "validateAgentListRequest", "validateAgentListResponse"),
   deleteAgent: (input: AgentDeleteRequest): Promise<void> =>
-    request("agent_delete", input, validateAgentDeleteRequest, validateAgentDeleteResponse),
+    request("agent_delete", input, "validateAgentDeleteRequest", "validateAgentDeleteResponse"),
   saveAgent: (input: AgentSaveRequest): Promise<AgentConfiguration> =>
-    request("agent_save", input, validateAgentSaveRequest, validateAgentSaveResponse),
+    request("agent_save", input, "validateAgentSaveRequest", "validateAgentSaveResponse"),
   controlAgentRuntime: (input: AgentRuntimeControlRequest): Promise<AgentRuntimeState> =>
-    request("agent_runtime_control", input, validateAgentRuntimeControlRequest, validateAgentRuntimeControlResponse),
+    request("agent_runtime_control", input, "validateAgentRuntimeControlRequest", "validateAgentRuntimeControlResponse"),
   openAgentWorkspace: (input: ExperienceAgentRequest): Promise<void> =>
-    request("agent_workspace_open", input, validateExperienceAgentRequest, validateOpenExternalLinkResponse),
+    request("agent_workspace_open", input, "validateExperienceAgentRequest", "validateOpenExternalLinkResponse"),
   getUserProfile: (input: UserProfileGetRequest): Promise<UserProfile> =>
-    request("user_profile_get", input, validateUserProfileGetRequest, validateUserProfileGetResponse),
+    request("user_profile_get", input, "validateUserProfileGetRequest", "validateUserProfileGetResponse"),
   saveUserProfile: (input: UserProfileSaveRequest): Promise<UserProfile> =>
-    request("user_profile_save", input, validateUserProfileSaveRequest, validateUserProfileSaveResponse),
+    request("user_profile_save", input, "validateUserProfileSaveRequest", "validateUserProfileSaveResponse"),
   setSecret: (input: SecretSetRequest): Promise<SecretStatus> =>
-    request("secret_set", input, validateSecretSetRequest, validateSecretSetResponse),
+    request("secret_set", input, "validateSecretSetRequest", "validateSecretSetResponse"),
   secretStatus: (input: SecretStatusRequest): Promise<SecretStatus> =>
-    request("secret_status", input, validateSecretStatusRequest, validateSecretStatusResponse),
+    request("secret_status", input, "validateSecretStatusRequest", "validateSecretStatusResponse"),
   testModel: (input: ModelProfileTestRequest): Promise<ModelTestResult> =>
-    request("model_profile_test", input, validateModelProfileTestRequest, validateModelProfileTestResponse),
+    request("model_profile_test", input, "validateModelProfileTestRequest", "validateModelProfileTestResponse"),
   listModels: (input: ModelListRequest): Promise<ModelListResult> =>
-    request("model_profile_list", input, validateModelListRequest, validateModelListResponse),
+    request("model_profile_list", input, "validateModelListRequest", "validateModelListResponse"),
   experienceList: (input: ExperienceAgentRequest): Promise<ExperienceEntry[]> =>
-    request("experience_list", input, validateExperienceAgentRequest, validateExperienceListResponse),
+    request("experience_list", input, "validateExperienceAgentRequest", "validateExperienceListResponse"),
   experienceAdd: (input: ExperienceAddRequest): Promise<ExperienceEntry> =>
-    request("experience_add", input, validateExperienceAddRequest, validateExperienceAddResponse),
+    request("experience_add", input, "validateExperienceAddRequest", "validateExperienceAddResponse"),
   experienceUpdate: (input: ExperienceUpdateRequest): Promise<ExperienceEntry> =>
-    request("experience_update", input, validateExperienceUpdateRequest, validateExperienceUpdateResponse),
+    request("experience_update", input, "validateExperienceUpdateRequest", "validateExperienceUpdateResponse"),
   experienceDelete: (input: ExperienceDeleteRequest): Promise<ExperienceEntry[]> =>
-    request("experience_delete", input, validateExperienceDeleteRequest, validateExperienceDeleteResponse),
+    request("experience_delete", input, "validateExperienceDeleteRequest", "validateExperienceDeleteResponse"),
   experiencePrune: (input: ExperiencePruneRequest): Promise<ExperienceEntry[]> =>
-    request("experience_prune", input, validateExperiencePruneRequest, validateExperiencePruneResponse),
+    request("experience_prune", input, "validateExperiencePruneRequest", "validateExperiencePruneResponse"),
   importDevelopmentModel: (input: DevelopmentModelImportRequest): Promise<GlobalConfiguration> =>
-    request("development_model_import", input, validateDevelopmentModelImportRequest, validateDevelopmentModelImportResponse),
+    request("development_model_import", input, "validateDevelopmentModelImportRequest", "validateDevelopmentModelImportResponse"),
   importAvatar: (input: AvatarImportRequest): Promise<AvatarObject | null> =>
-    request("avatar_import", input, validateAvatarImportRequest, validateAvatarImportResponse),
+    request("avatar_import", input, "validateAvatarImportRequest", "validateAvatarImportResponse"),
   readAvatar: (input: AvatarReadRequest): Promise<AvatarData> =>
-    request("avatar_read", input, validateAvatarReadRequest, validateAvatarReadResponse),
+    request("avatar_read", input, "validateAvatarReadRequest", "validateAvatarReadResponse"),
   pickAttachments: (input: AttachmentImportRequest): Promise<AttachmentImportResult> =>
-    request("attachment_pick", input, validateAttachmentImportRequest, validateAttachmentPickResponse),
+    request("attachment_pick", input, "validateAttachmentImportRequest", "validateAttachmentPickResponse"),
   pasteAttachment: (input: AttachmentPasteRequest): Promise<AttachmentObject> =>
-    request("attachment_paste", input, validateAttachmentPasteRequest, validateAttachmentPasteResponse),
+    request("attachment_paste", input, "validateAttachmentPasteRequest", "validateAttachmentPasteResponse"),
   readAttachment: (input: AttachmentReadRequest): Promise<AttachmentData> =>
-    request("attachment_read", input, validateAttachmentReadRequest, validateAttachmentReadResponse),
+    request("attachment_read", input, "validateAttachmentReadRequest", "validateAttachmentReadResponse"),
   openAttachment: (input: AttachmentOpenRequest): Promise<boolean> =>
-    request("attachment_open", input, validateAttachmentOpenRequest, validateAttachmentOpenResponse),
+    request("attachment_open", input, "validateAttachmentOpenRequest", "validateAttachmentOpenResponse"),
   discardAttachments: (input: AttachmentDiscardRequest): Promise<AttachmentDiscardResult> =>
-    request("attachment_discard", input, validateAttachmentDiscardRequest, validateAttachmentDiscardResponse),
-  /** 读取系统剪贴板纯文本；走原生实现，避免 WebView2 对 clipboard.readText 的授权限制。 */
-  readClipboardText: async (): Promise<string> => {
+    request("attachment_discard", input, "validateAttachmentDiscardRequest", "validateAttachmentDiscardResponse"),
+  readClipboard: async (): Promise<ClipboardContent | null> => {
     if (!isDesktopEnvironment()) throw clientError("请在 Sageroom 桌面应用中粘贴。", "CAPABILITY_UNSUPPORTED")
     let output: unknown
-    try { output = await invoke("clipboard_read_text") } catch {
+    try { output = await invoke("clipboard_read") } catch {
       throw clientError("无法读取剪贴板，请稍后重试。")
     }
-    const response = output as ApiResponse<string>
-    if (response && typeof response === "object" && "error" in response) throw new IpcError(response.error)
-    if (!response || typeof response !== "object" || !("data" in response) || typeof response.data !== "string") {
-      throw clientError("剪贴板返回的数据不符合当前合同。")
+    const response = output as ApiResponse<ClipboardContent | null>
+    if (response && typeof response === "object") {
+      if ("error" in response) throw new IpcError(response.error)
+      const content = response.data
+      if (content === null || (content?.kind === "text" && typeof content.text === "string") ||
+        (content?.kind === "image" && typeof content.data_base64 === "string")) return content
     }
-    return response.data
+    throw clientError("剪贴板返回的数据不符合当前合同。")
   },
   exit: (input: ExitRequest): Promise<ExitResult> =>
-    request("app_request_exit", input, validateExitRequest, validateExitResponse),
+    request("app_request_exit", input, "validateExitRequest", "validateExitResponse"),
   completeExit: (input: ExitReadyRequest): Promise<ExitResult> =>
-    request("app_exit_ready", input, validateExitReadyRequest, validateExitReadyResponse),
+    request("app_exit_ready", input, "validateExitReadyRequest", "validateExitReadyResponse"),
   async subscribeLifecycle(onEvent: (event: AppLifecycleEvent) => void, onError: (error: IpcError) => void) {
     if (!isDesktopEnvironment()) throw clientError("请在桌面应用中使用窗口生命周期。", "CAPABILITY_UNSUPPORTED")
+    const validateAppLifecycleEvent = await loadValidator("validateAppLifecycleEvent")
     return listen<unknown>("sageroom://lifecycle", ({ payload }) => {
       if (!validateAppLifecycleEvent(payload)) { onError(clientError("收到的生命周期事件不符合当前合同。")); return }
       onEvent(payload as AppLifecycleEvent)
@@ -403,6 +305,7 @@ export const ipc = {
     if (!isDesktopEnvironment()) {
       throw clientError("请在 Sageroom 桌面应用中使用聊天。", "CAPABILITY_UNSUPPORTED")
     }
+    const validateDomainEvent = await loadValidator("validateDomainEvent")
     return listen<unknown>("sageroom://domain", ({ payload }) => {
       if (!validateDomainEvent(payload)) {
         onError(clientError("收到的数据事件不符合当前合同，请重新加载。"))

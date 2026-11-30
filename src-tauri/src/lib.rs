@@ -37,7 +37,6 @@ pub fn run() {
             app::window_frame::configure(&main_window)?;
             app.manage(app::tray::TrayState::default());
             app::lifecycle::install_tray(&handle)?;
-            app::tray::install_popup(&handle)?;
             app::lifecycle::restore_window_state(&handle);
             app::tray::start_flasher(handle.clone());
             Ok(())
@@ -97,11 +96,18 @@ pub fn run() {
             app::commands::attachment_read,
             app::commands::attachment_open,
             app::commands::attachment_discard,
-            app::commands::clipboard_read_text,
+            app::commands::clipboard_read,
             app::commands::app_request_exit,
             app::commands::app_exit_ready,
         ])
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label() == "main"
+                && let tauri::WindowEvent::Focused(focused) = event
+                && let Some(main) = window.app_handle().get_webview_window("main")
+            {
+                app::lifecycle::set_webview_memory_target(&main, *focused);
+            }
             if window.label() == "main"
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState, type CSSProperties } from "react"
+import { Suspense, useCallback, useEffect, useState, type CSSProperties } from "react"
 import { IconX } from "@tabler/icons-react"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { ToastProvider } from "@/components/ui/toast"
 import { ipc } from "@/app/ipc"
 import { loadUiPreferences, useTrayFlashOnMessage } from "./uiPreferences"
 import { useChatSession } from "@/features/chat/useChatSession"
@@ -19,8 +21,9 @@ const resizeDirections = ["North", "NorthEast", "East", "SouthEast", "South", "S
 
 export function AppShell() {
   const session = useChatSession()
-  return <ConfigurationProvider snapshot={session.snapshot}><ApplicationShell session={session} /></ConfigurationProvider>
-
+  return <ToastProvider><TooltipProvider>
+    <ConfigurationProvider snapshot={session.snapshot}><ApplicationShell session={session} /></ConfigurationProvider>
+  </TooltipProvider></ToastProvider>
 }
 
 function ApplicationShell({ session }: { session: ReturnType<typeof useChatSession> }) {
@@ -28,6 +31,7 @@ function ApplicationShell({ session }: { session: ReturnType<typeof useChatSessi
   const runtime = useConfigurationRuntime()
   const previewAppearance = useConfigurationAppearance()
   const [currentPage, setCurrentPage] = useState<PageId>("chat")
+  const [visitedPages, setVisitedPages] = useState<readonly PageId[]>(["chat"])
   const [focused, setFocused] = useState(() => document.hasFocus())
   const windowState = useWindowState()
   const [pixelRatio, setPixelRatio] = useState(() => window.devicePixelRatio)
@@ -43,6 +47,7 @@ function ApplicationShell({ session }: { session: ReturnType<typeof useChatSessi
   const setChatActive = session.setChatActive
   const navigate = useCallback((page: PageId) => {
     setChatActive(page === "chat")
+    setVisitedPages((pages) => pages.includes(page) ? pages : [...pages, page])
     setCurrentPage(page)
   }, [setChatActive])
 
@@ -111,10 +116,11 @@ function ApplicationShell({ session }: { session: ReturnType<typeof useChatSessi
           <NavigationRail pages={applicationPages} current={currentPage} unreadTotal={unreadTotal} onNavigate={navigate} />
           <main className="application-pages">
             {applicationPages.map(({ id, title, component: Page }) => {
+              if (!visitedPages.includes(id)) return null
               const active = id === currentPage
               return (
                 <section key={id} className="application-page" aria-label={title} hidden={!active} inert={!active}>
-                  <Page session={session} inbox={inbox} active={active} onNavigate={navigate} />
+                  <Suspense fallback={null}><Page session={session} inbox={inbox} active={active} onNavigate={navigate} /></Suspense>
                 </section>
               )
             })}

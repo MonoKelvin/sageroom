@@ -1,6 +1,7 @@
 import type {} from "@testing-library/jest-dom/vitest"
 import { act, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { ipc } from "@/app/ipc"
 import type { ApplicationPageProps } from "@/app/navigation"
 import type { AgentRuntimeStatus } from "@/contracts/generated"
 import { ChatView } from "./ChatView"
@@ -65,6 +66,16 @@ describe("群聊输入提示", () => {
 })
 
 describe("会话未读", () => {
+  it("不从历史页预读未渲染的图片附件", async () => {
+    const history = page(["1"])
+    history.items[0].parts = [{ kind: "attachment", attachment: {
+      id: "history-image", kind: "image", file_name: "history.png", mime_type: "image/png", byte_size: 1024, width: 100, height: 100,
+    } }]
+    const read = vi.spyOn(ipc, "readAttachment").mockRejectedValue(new Error("不应读取"))
+    render(<ChatView inbox={inboxFixture()} session={{ ...sessionFor(), page: history }} active onNavigate={vi.fn()} />)
+    await act(async () => {})
+    expect(read).not.toHaveBeenCalled()
+  })
   it("列表项展示发送者摘要、未读角标，并在聚焦时清角标并提示未读", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true)
     const summary = inboxSummary([inboxConversation({

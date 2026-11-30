@@ -13,6 +13,15 @@ use tokio::sync::oneshot;
 
 const KEY: &str = "synthetic-fixture-key-not-a-real-secret";
 
+#[test]
+fn retry_after_accepts_delta_seconds_and_http_date() {
+    assert_eq!(retry_after_delay("10", 0), Duration::from_secs(10));
+    assert_eq!(retry_after_delay("Thu, 01 Jan 1970 00:00:05 GMT", 2_000), Duration::from_secs(3));
+    assert_eq!(retry_after_delay("Thu, 01 Jan 1970 00:00:05 GMT", 6_000), Duration::ZERO);
+    assert_eq!(retry_after_delay("invalid", 0), Duration::ZERO);
+    assert!(retry_after_delay("9999999999999999999999999", 0) > Duration::from_secs(60));
+}
+
 struct Request {
     path: String,
     headers: BTreeMap<String, String>,

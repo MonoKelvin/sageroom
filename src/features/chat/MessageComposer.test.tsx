@@ -3,9 +3,13 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { message, snapshot } from "./chat.test-fixtures"
+import { ipc } from "@/app/ipc"
 import { MessageComposer } from "./MessageComposer"
 
-vi.mock("@/app/ipc", () => ({ errorMessage: (error: unknown) => error instanceof Error ? error.message : "测试失败" }))
+vi.mock("@/app/ipc", () => ({
+  ipc: { readClipboard: vi.fn(), pasteAttachment: vi.fn(), readAttachment: vi.fn().mockRejectedValue(new Error("无预览")) },
+  errorMessage: (error: unknown) => error instanceof Error ? error.message : "测试失败",
+}))
 
 beforeEach(() => vi.clearAllMocks())
 const addedMethods: string[] = []
@@ -243,6 +247,35 @@ describe("消息输入", () => {
     // 删除选区后内容与光标正确
     fireEvent.click(screen.getByRole("menuitem", { name: "删除" }))
     expect(input).toHaveValue("")
+  })
+
+  it("从系统剪贴板粘贴文本并替换输入框选区", async () => {
+    vi.mocked(ipc.readClipboard).mockResolvedValueOnce({ kind: "text", text: "甲\r\n乙" })
+    render(<MessageComposer dataGenerationId="generation" disabled={false} onSend={vi.fn()} />)
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息输入" })
+    fireEvent.change(input, { target: { value: "早上好呀" } })
+    input.setSelectionRange(1, 3)
+    fireEvent.contextMenu(input)
+    fireEvent.click(screen.getByRole("menuitem", { name: "粘贴" }))
+    await waitFor(() => expect(input).toHaveValue("早甲\n乙呀"))
+    expect(ipc.pasteAttachment).not.toHaveBeenCalled()
+  })
+
+  it("右键粘贴系统剪贴板图片为附件，不替换草稿选区", async () => {
+    const attachment = { id: "clipboard-image", kind: "image" as const, file_name: "粘贴的图片.png", mime_type: "image/png", byte_size: 4, width: 1, height: 1 }
+    vi.mocked(ipc.readClipboard).mockResolvedValueOnce({ kind: "image", data_base64: "aW1n" })
+    vi.mocked(ipc.pasteAttachment).mockResolvedValueOnce(attachment)
+    render(<MessageComposer dataGenerationId="generation" disabled={false} onSend={vi.fn()} />)
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息输入" })
+    fireEvent.change(input, { target: { value: "图片说明" } })
+    input.setSelectionRange(0, 2)
+    fireEvent.contextMenu(input)
+    fireEvent.click(screen.getByRole("menuitem", { name: "粘贴" }))
+    expect(await screen.findByRole("button", { name: "移除 粘贴的图片.png" })).toBeVisible()
+    expect(ipc.pasteAttachment).toHaveBeenCalledWith({ data_generation_id: "generation", file_name: attachment.file_name, data_base64: "aW1n" })
+    expect(input).toHaveValue("图片说明")
+    expect(input.selectionStart).toBe(0)
+    expect(input.selectionEnd).toBe(2)
   })
 
   it("输入框禁用时右键菜单不可编辑操作", async () => {

@@ -17,10 +17,7 @@ html[data-tray-popup="true"] body { overflow: hidden; }
   box-shadow: none;
   overflow: hidden;
 }
-.tray-panel-empty { margin: 0; padding: 0 var(--space-2); color: var(--text-secondary); font-size: var(--font-caption); }
-.tray-panel-error { display: flex; flex-direction: column; gap: var(--space-2); padding: 0 var(--space-2); color: var(--text-secondary); font-size: var(--font-caption); }
-.tray-panel-error p { margin: 0; overflow-wrap: anywhere; }
-.tray-panel-error button { align-self: flex-start; padding: var(--space-1) var(--space-2); border: var(--stroke-width) solid var(--floating-border); border-radius: var(--radius); background: transparent; color: var(--text-primary); font-size: var(--font-caption); cursor: pointer; }
+.tray-panel-empty { margin: 0; padding: 0 var(--space-2); color: var(--text-secondary); font-size: var(--font-caption); overflow-wrap: anywhere; }
 /* 四周内边距统一由 panel 提供，列表不再额外加上下留白。 */
 .tray-conversation-list { display: flex; flex: 1; flex-direction: column; gap: calc(var(--size-unit) * .5); min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
 /* 固定单项高度，Rust 侧用同一尺寸计算窗口高度（52px = 8 内边距×2 + 18 标题 + 2 间距 + 16 摘要）。 */

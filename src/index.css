@@ -35,10 +35,8 @@
   /* 未读提示独立用红，不跟随品牌色；导航角标、会话标签、托盘圆点共用 */
   --unread-accent: #c94a4a;
   --unread-accent-foreground: #ffffff;
-  /* 自己发送的消息：品牌底 + 白字；选中文字时用黑底保证在品牌色上仍清晰 */
   --self-bubble-bg: var(--semantic-accent);
   --self-bubble-foreground: #ffffff;
-  --self-bubble-selection-bg: #000000;
   /* 对方消息：浅色模式用浅灰与近白色卡片拉开差异，不要用 surface-content（纯白） */
   --other-bubble-bg: var(--surface-workspace);
   --status-danger: #ab3b3b;

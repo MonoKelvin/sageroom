@@ -388,13 +388,10 @@ pub async fn tray_open_main(
         let app = window.app_handle();
         // 先完成“打开主界面”这个用户明确意图，再做标已读：
         // 标已读依赖数据库 worker，若它排队或失败，不能拖住窗口唤回。
-        crate::app::tray::hide_popup(app);
-        let opened = crate::app::lifecycle::show_main(app);
-        // 面板只为会话而存在，唤回后落在聊天页，避免停在用户上次浏览的其他页面。
-        // 不靠 eval 注入 DOM 事件：事件可能早于主窗口 React 挂载而丢失，
-        // 因此在 Rust 侧留下待领取意图，主窗口挂载或重新聚焦时主动读取。
         state.request_chat_open();
-        let _ = app.emit("sageroom-open-chat", ());
+        let opened = crate::app::lifecycle::show_main(app);
+        crate::app::tray::hide_popup(app);
+        let _ = app.emit_to("main", "sageroom-open-chat", ());
         if let Some(through_seq) = request.through_seq {
             let _ = state
                 .mark_inbox_read(InboxMarkReadRequest {
@@ -808,27 +805,31 @@ pub async fn attachment_pick(
                 attachments: Vec::new(),
             });
         };
-        let mut incoming = Vec::new();
-        for file in paths.into_iter().take(9) {
-            let path = file
-                .into_path()
-                .map_err(|_| AppError::invalid("attachment", "只能选择本地文件。"))?;
-            incoming.push(crate::attachments::file::read_selection(&path)?);
-        }
-        if incoming.is_empty() {
-            return Ok(AttachmentImportResult {
-                attachments: Vec::new(),
-            });
-        }
-        worker
-            .call(move |database| {
-                let mut attachments = Vec::with_capacity(incoming.len());
-                for item in incoming {
-                    attachments.push(database.import_attachment(&request.data_generation_id, item)?);
+        let paths = paths.into_iter().take(9).map(|file| {
+            file.into_path().map_err(|_| AppError::invalid("attachment", "只能选择本地文件。"))
+        }).collect::<AppResult<Vec<_>>>()?;
+        let mut attachments = Vec::<AttachmentObject>::with_capacity(paths.len());
+        for path in paths {
+            let result = async {
+                let item = tauri::async_runtime::spawn_blocking(move || crate::attachments::file::read_selection(&path))
+                    .await
+                    .map_err(|_| AppError::new(ErrorCode::InternalError, "文件读取未完成。"))??;
+                let generation = request.data_generation_id.clone();
+                worker.call(move |database| database.import_attachment(&generation, item)).await
+            }.await;
+            match result {
+                Ok(attachment) => attachments.push(attachment),
+                Err(error) => {
+                    if !attachments.is_empty() {
+                        let ids = attachments.into_iter().map(|attachment| attachment.id).collect::<Vec<_>>();
+                        let generation = request.data_generation_id;
+                        let _ = worker.call(move |database| database.discard_attachments(&generation, &ids)).await;
+                    }
+                    return Err(error);
                 }
-                Ok(AttachmentImportResult { attachments })
-            })
-            .await
+            }
+        }
+        Ok(AttachmentImportResult { attachments })
     }
     .await;
     Ok(result.into())
@@ -1053,28 +1054,39 @@ pub async fn app_exit_ready(
     Ok(result.into())
 }
 
-/// 读取系统剪贴板纯文本。
-/// WebView2 里 navigator.clipboard.readText 需要额外运行时授权，常被拒绝；
-/// 走原生剪贴板可避免权限提示，也与系统右键菜单行为一致。
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClipboardContent {
+    Text { text: String },
+    Image { data_base64: String },
+}
+
 #[tauri::command]
-pub async fn clipboard_read_text(window: WebviewWindow) -> Result<ApiResponse<String>, AppError> {
+pub async fn clipboard_read(
+    window: WebviewWindow,
+) -> Result<ApiResponse<Option<ClipboardContent>>, AppError> {
     let result = async {
         trusted_window(&window)?;
-        read_clipboard_text()
+        tauri::async_runtime::spawn_blocking(read_clipboard)
+            .await
+            .map_err(|_| AppError::new(ErrorCode::InternalError, "无法读取系统剪贴板。"))?
     }
     .await;
     Ok(result.into())
 }
 
 #[cfg(windows)]
-fn read_clipboard_text() -> AppResult<String> {
+fn read_clipboard() -> AppResult<Option<ClipboardContent>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use crate::attachments::file::IMAGE_LIMIT;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
 
-    // 剪贴板可能被其他进程短暂占用，最多重试若干次。
+    const BITMAP_LIMIT: usize = 128 * 1024 * 1024;
     let mut opened = false;
     for _ in 0..8 {
         if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
@@ -1090,36 +1102,121 @@ fn read_clipboard_text() -> AppResult<String> {
         ));
     }
 
-    // 无论读取是否成功都要关闭剪贴板。
-    let read = (|| -> AppResult<String> {
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) } == 0 {
-            return Ok(String::new());
+    let png_format = unsafe { RegisterClipboardFormatW(windows_sys::w!("PNG")) };
+    let read = (|| -> AppResult<_> {
+        let formats = [
+            png_format,
+            CF_DIBV5.into(),
+            CF_DIB.into(),
+            CF_UNICODETEXT.into(),
+        ];
+        let Some(format) = formats
+            .into_iter()
+            .find(|format| *format != 0 && unsafe { IsClipboardFormatAvailable(*format) } != 0)
+        else {
+            return Ok(None);
+        };
+        let handle = unsafe { GetClipboardData(format) };
+        let size = unsafe { GlobalSize(handle) };
+        let limit = if format == u32::from(CF_DIB) || format == u32::from(CF_DIBV5) {
+            BITMAP_LIMIT
+        } else {
+            IMAGE_LIMIT as usize
+        };
+        if size > limit {
+            return Err(AppError::invalid("clipboard", "剪贴板内容过大。"));
         }
-        let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
-        if handle.is_null() {
-            return Ok(String::new());
+        let unavailable = || {
+            AppError::new(ErrorCode::CapabilityUnsupported, "无法读取系统剪贴板。")
+        };
+        if size == 0 {
+            return Err(unavailable());
         }
-        let pointer = unsafe { GlobalLock(handle) } as *const u16;
+        let pointer = unsafe { GlobalLock(handle) }.cast::<u8>();
         if pointer.is_null() {
-            return Ok(String::new());
+            return Err(unavailable());
         }
-        let mut length = 0usize;
-        unsafe {
-            while *pointer.add(length) != 0 {
-                length += 1;
-            }
-        }
-        let text = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length)) };
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
         unsafe { GlobalUnlock(handle) };
-        Ok(text)
+        Ok(Some((format, bytes)))
     })();
-
     unsafe { CloseClipboard() };
-    read
+
+    let Some((format, mut bytes)) = read? else {
+        return Ok(None);
+    };
+    if format == u32::from(CF_UNICODETEXT) {
+        let text = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect::<Vec<_>>();
+        return Ok(Some(ClipboardContent::Text {
+            text: String::from_utf16_lossy(&text),
+        }));
+    }
+    // 截图工具可能只提供 DIB，不提供可直接作为附件的 PNG。
+    if format != png_format {
+        bytes = clipboard_bitmap_to_png(&bytes, BITMAP_LIMIT as u64)?;
+    } else if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(AppError::invalid("clipboard", "无法读取剪贴板中的图片。"));
+    }
+    if bytes.len() as u64 > IMAGE_LIMIT {
+        return Err(AppError::invalid(
+            "clipboard",
+            &format!("剪贴板图片超过 {} MiB。", IMAGE_LIMIT / 1024 / 1024),
+        ));
+    }
+    Ok(Some(ClipboardContent::Image {
+        data_base64: STANDARD.encode(bytes),
+    }))
+}
+
+#[cfg(windows)]
+fn clipboard_bitmap_to_png(bytes: &[u8], bitmap_limit: u64) -> AppResult<Vec<u8>> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, codecs::bmp::BmpDecoder};
+    use std::io::Cursor;
+
+    let invalid = |_| AppError::invalid("clipboard", "无法读取剪贴板中的图片。");
+    let decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes)).map_err(invalid)?;
+    if decoder.total_bytes() > bitmap_limit {
+        return Err(AppError::invalid("clipboard", "剪贴板图片尺寸过大。"));
+    }
+    let image = DynamicImage::from_decoder(decoder).map_err(invalid)?;
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).map_err(invalid)?;
+    Ok(png.into_inner())
+}
+
+#[cfg(all(test, windows))]
+mod clipboard_tests {
+    use super::clipboard_bitmap_to_png;
+
+    #[test]
+    fn converts_clipboard_dib_without_a_file_header() {
+        let mut dib = [0u8; 44];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib[40..44].copy_from_slice(&[30, 20, 10, 0]);
+        let png = clipboard_bitmap_to_png(&dib, 44).unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.get_pixel(0, 0).0, [10, 20, 30]);
+    }
+
+    #[test]
+    fn rejects_invalid_clipboard_bitmap() {
+        assert!(clipboard_bitmap_to_png(&[], 44).is_err());
+    }
 }
 
 #[cfg(not(windows))]
-fn read_clipboard_text() -> AppResult<String> {
+fn read_clipboard() -> AppResult<Option<ClipboardContent>> {
     Err(AppError::new(
         ErrorCode::CapabilityUnsupported,
         "当前平台暂不支持读取剪贴板。",

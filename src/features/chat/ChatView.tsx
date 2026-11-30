@@ -13,7 +13,6 @@ import { MessageComposer } from "./MessageComposer"
 import { MessageList } from "./MessageList"
 import { SearchPanel } from "./SearchPanel"
 import { formatConversationTime } from "./message-time"
-import { prefetchAttachments } from "./attachment-sources"
 import { availableScenes, sceneAdapters } from "./scenes"
 import "./chat.css"
 
@@ -33,11 +32,6 @@ export function ChatView({ session, inbox, active, onNavigate }: ApplicationPage
     return pending.length ? { ...session.page, items: [...session.page.items, ...pending] } : session.page
   }, [session.page, session.pendingMessages])
   const items = page?.items
-  useEffect(() => {
-    if (!generation || !items) return
-    const ids = items.flatMap((item) => item.parts.flatMap((part) => part.kind === "attachment" && part.attachment.kind === "image" ? [part.attachment.id] : []))
-    prefetchAttachments(generation, ids.slice(0, 48))
-  }, [generation, items])
   const quoteId = selectedQuote?.generation === generation ? selectedQuote.message.id : null
   const committedItems = session.page?.items
   const loadedMessages = useMemo(() => new Map(committedItems?.filter((message) => message.state === "visible").map((message) => [message.id, message])), [committedItems])

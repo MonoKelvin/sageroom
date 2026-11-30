@@ -64,6 +64,17 @@ impl std::fmt::Debug for ChatReply {
     }
 }
 
+pub(crate) struct ChatFailure {
+    pub error: AppError,
+    pub retry_after_429: Option<Duration>,
+}
+
+impl From<AppError> for ChatFailure {
+    fn from(error: AppError) -> Self {
+        Self { error, retry_after_429: None }
+    }
+}
+
 pub struct ModelGateway {
     client: Client,
     /// 仅用于模型列表这类 SDK 未覆盖的简单 GET 请求。
@@ -124,7 +135,6 @@ impl ModelGateway {
         self.chat_with_reasoning(profile, api_key, system, context, Some(ReasoningEffort::Zero), cancellation).await
     }
 
-    /// 工具助手不指定推理强度，使用模型服务的默认行为。
     pub async fn chat_with_reasoning(
         &self,
         profile: ModelProfile,
@@ -134,13 +144,38 @@ impl ModelGateway {
         reasoning: Option<ReasoningEffort>,
         cancellation: CancellationToken,
     ) -> AppResult<ChatReply> {
+        self.chat_once(profile, api_key, system, context, reasoning, cancellation)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) async fn tool_chat(
+        &self,
+        profile: ModelProfile,
+        api_key: String,
+        system: String,
+        context: String,
+        cancellation: CancellationToken,
+    ) -> Result<ChatReply, ChatFailure> {
+        self.chat_once(profile, api_key, system, context, None, cancellation).await
+    }
+
+    async fn chat_once(
+        &self,
+        profile: ModelProfile,
+        api_key: String,
+        system: String,
+        context: String,
+        reasoning: Option<ReasoningEffort>,
+        cancellation: CancellationToken,
+    ) -> Result<ChatReply, ChatFailure> {
         if cancellation.is_cancelled() {
-            return Err(chat_cancelled(false));
+            return Err(chat_cancelled(false).into());
         }
         let (endpoint, options) = prepare_chat(&profile, &api_key, &system, &context, reasoning)?;
         let _permit = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err(chat_cancelled(false)),
+            _ = cancellation.cancelled() => return Err(chat_cancelled(false).into()),
             permit = self.limits.chat_permits.acquire() => permit.map_err(|_| safe_error(
                 ErrorCode::ShuttingDown, "模型调用队列已关闭。", false,
             ))?,
@@ -148,7 +183,7 @@ impl ModelGateway {
         // Queue time is excluded from the request deadline.
         let deadline = tokio::time::Instant::now() + self.chat_deadline;
         if cancellation.is_cancelled() {
-            return Err(chat_cancelled(false));
+            return Err(chat_cancelled(false).into());
         }
         let target = ServiceTarget {
             endpoint: Endpoint::from_owned(endpoint),
@@ -166,11 +201,11 @@ impl ModelGateway {
         });
         let response = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err(chat_cancelled(true)),
+            _ = cancellation.cancelled() => return Err(chat_cancelled(true).into()),
             _ = tokio::time::sleep_until(deadline) => return Err(safe_error(
                 ErrorCode::IoError, "模型调用超时，服务端可能仍在处理请求。", true,
-            )),
-            response = call => response.map_err(sdk_error)?,
+            ).into()),
+            response = call => response.map_err(chat_failure)?,
         };
         let text = chat_text(&response, &api_key)?;
         Ok(ChatReply {
@@ -399,6 +434,26 @@ fn usage_counter(value: Option<i32>) -> Option<u32> {
     value.and_then(|count| u32::try_from(count).ok())
 }
 
+fn chat_failure(error: genai::Error) -> ChatFailure {
+    let retry_after_429 = (error.status().is_some_and(|status| status.as_u16() == 429)).then(|| {
+        error.headers()
+            .and_then(|headers| headers.get(reqwest::header::RETRY_AFTER))
+            .and_then(|header| header.to_str().ok())
+            .map_or(Duration::ZERO, |value| retry_after_delay(value, crate::domain::error::now_ms()))
+    });
+    ChatFailure { error: sdk_error(error), retry_after_429 }
+}
+
+fn retry_after_delay(value: &str, now: i64) -> Duration {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Duration::from_secs(value.parse().unwrap_or(u64::MAX));
+    }
+    chrono::DateTime::parse_from_rfc2822(value).map_or(Duration::ZERO, |date| {
+        Duration::from_millis(date.timestamp_millis().saturating_sub(now).max(0) as u64)
+    })
+}
+
 fn sdk_error(error: genai::Error) -> AppError {
     let (code, message) = match error.status().map(|status| status.as_u16()) {
         Some(401 | 403) => (ErrorCode::PermissionDenied, "模型服务拒绝凭据或访问权限。"),
@@ -408,7 +463,7 @@ fn sdk_error(error: genai::Error) -> AppError {
         ),
         Some(429) => (
             ErrorCode::Backpressure,
-            "模型服务拒绝请求，请检查服务端限额。",
+            "模型服务拒绝了本次请求（HTTP 429）。",
         ),
         Some(400 | 422) => (
             ErrorCode::CapabilityUnsupported,

@@ -34,6 +34,12 @@ function messageText(message: ChatMessage): string {
   return message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join("")
 }
 
+function selectedBubbleText(bubble: HTMLElement): string {
+  const selection = bubble.ownerDocument.getSelection()
+  if (!selection?.rangeCount || selection.isCollapsed) return ""
+  return bubble.contains(selection.getRangeAt(0).commonAncestorContainer) ? selection.toString() : ""
+}
+
 type MessageActions = {
   quotes?: ReadonlyMap<string, ChatMessage>
   onQuote?: (message: ChatMessage) => void
@@ -52,6 +58,7 @@ const MessageRow = memo(function MessageRow({ message, participant, participants
   const [pending, setPending] = useState(false)
   const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null)
   const recallRequest = useRef<string | null>(null)
+  const selectionAtMenuOpen = useRef("")
   const quoted = useRef(false)
   const alive = useRef(false)
   const recallDeadline = message.created_at + RECALL_WINDOW_MS
@@ -83,7 +90,7 @@ const MessageRow = memo(function MessageRow({ message, participant, participants
   async function copy() {
     setFeedback(null)
     try {
-      await navigator.clipboard.writeText(messageText(message))
+      await navigator.clipboard.writeText(selectionAtMenuOpen.current || text)
     } catch { if (alive.current) toast.error("复制失败，请重试。") }
   }
 
@@ -137,7 +144,16 @@ const MessageRow = memo(function MessageRow({ message, participant, participants
             boundary={chatBoundary}
             onCloseAutoFocus={(event) => { if (quoted.current) { event.preventDefault(); quoted.current = false } }}
           >
-            <div ref={bubbleRef} className={cn("chat-message-bubble", self ? "chat-message-bubble-self" : "chat-message-bubble-other")} data-media={attachments.length > 0 && !text ? "" : undefined}>
+            <div
+              ref={bubbleRef}
+              className={cn("chat-message-bubble", self ? "chat-message-bubble-self" : "chat-message-bubble-other")}
+              data-media={attachments.length > 0 && !text ? "" : undefined}
+              onMouseDown={(event) => {
+                // 右键按下可能在 contextmenu 触发前清掉原选区。
+                if (event.button === 2 && selectedBubbleText(event.currentTarget)) event.preventDefault()
+              }}
+              onContextMenu={(event) => { selectionAtMenuOpen.current = selectedBubbleText(event.currentTarget) }}
+            >
               {message.state === "visible" && message.quote_message_id && <button type="button" className="chat-message-quote" disabled={!original || !onLocateQuote} aria-label={original ? `定位引用 ${quoteName ?? "成员"}的消息` : "原消息不可用"} onClick={() => void locateQuote()}><strong>{quoteName ?? "引用"}</strong><span>{original?.state === "visible" ? messageText(original).slice(0, 120) : "原消息不可用"}</span></button>}
               {attachments.length > 0 && <MessageAttachments generation={generation ?? null} attachments={attachments} />}
               {message.state === "visible" ? (text && <span className="chat-message-text">{text}</span>) : "消息已删除"}

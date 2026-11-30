@@ -98,7 +98,7 @@ fn reading_delay_ms(addressed: bool, seed: u64) -> u64 {
 }
 
 struct Actor {
-    tool: bool,
+    tool_cursor: Option<Arc<Mutex<Option<i64>>>>,
     revision: DecimalString,
     content_epoch: DecimalString,
     credential_ref: Option<String>,
@@ -268,7 +268,7 @@ impl RuntimeSupervisor {
                                 .await;
                             }
                             for (id, actor) in &actors {
-                                if actor.tool {
+                                if actor.tool_cursor.is_some() {
                                     let addressed = mentions.0.contains(id)
                                         || (mentions.0.is_empty() && (mentions.2.is_none() || quote_sender.as_ref() == Some(id)));
                                     if id != &sender_id && !mentions.1 && addressed {
@@ -306,7 +306,7 @@ impl RuntimeSupervisor {
                                 .await
                                 .unwrap_or_else(|_| Uuid::now_v7().to_string());
                             for (id, actor) in &actors {
-                                if actor.tool {
+                                if actor.tool_cursor.is_some() {
                                     actor.notify_tool(&snapshot.latest_message_seq, false);
                                     continue;
                                 }
@@ -428,10 +428,11 @@ async fn reconcile(
         {
             continue;
         }
-        let prior_tool_signal = actors.remove(&agent.agent_id).and_then(|old| {
+        let prior_tool = actors.remove(&agent.agent_id).and_then(|old| {
             old.cancellation.cancel();
-            (old.tool && agent.agent_type == AgentType::Tool && old.revision == agent.revision
-                && restart != Some(agent.agent_id.as_str())).then(|| old.opportunities.borrow().clone())
+            (agent.agent_type == AgentType::Tool && old.revision == agent.revision
+                && restart != Some(agent.agent_id.as_str())).then_some(())?;
+            Some((old.opportunities.borrow().clone(), old.tool_cursor?))
         });
         let tool = agent.agent_type == AgentType::Tool;
         if credential_ref.is_none() {
@@ -449,7 +450,7 @@ async fn reconcile(
         }
         if !tool && actors
             .values()
-            .filter(|a| !a.tool && !a.opportunities.is_closed())
+            .filter(|a| a.tool_cursor.is_none() && !a.opportunities.is_closed())
             .count()
             >= 4
         {
@@ -466,17 +467,21 @@ async fn reconcile(
             continue;
         }
         let cancellation = shutdown.child_token();
-        let opportunity = prior_tool_signal.unwrap_or_else(|| Opportunity {
-            chain_id: Uuid::now_v7().to_string(),
-            reason: "initialized",
-            message_seq: if tool { snapshot.latest_message_seq.clone() } else { 0.into() },
-            mention_seq: 0.into(),
-        });
+        let (opportunity, tool_cursor) = if let Some((signal, cursor)) = prior_tool {
+            (signal, Some(cursor))
+        } else {
+            (Opportunity {
+                chain_id: Uuid::now_v7().to_string(),
+                reason: "initialized",
+                message_seq: if tool { snapshot.latest_message_seq.clone() } else { 0.into() },
+                mention_seq: 0.into(),
+            }, tool.then(|| Arc::new(Mutex::new(None))))
+        };
         let (opportunities, receiver) = watch::channel(opportunity);
         actors.insert(
             agent.agent_id.clone(),
             Actor {
-                tool,
+                tool_cursor: tool_cursor.clone(),
                 revision: agent.revision.clone(),
                 content_epoch: snapshot.room.content_epoch.clone(),
                 credential_ref,
@@ -489,8 +494,8 @@ async fn reconcile(
         let secrets = secrets.clone();
         let restore = !binding_changed && restart.is_none();
         tauri::async_runtime::spawn(async move {
-            if tool {
-                run_tool_actor(agent, worker, (models, secrets), receiver, cancellation).await;
+            if let Some(cursor) = tool_cursor {
+                run_tool_actor(agent, worker, (models, secrets), receiver, cancellation, cursor).await;
                 return;
             }
             run_actor(
@@ -541,13 +546,13 @@ async fn run_tool_actor(
     services: (AppResult<Arc<ModelGateway>>, AppResult<Arc<SecretStore>>),
     mut opportunities: watch::Receiver<Opportunity>,
     cancellation: CancellationToken,
+    cursor: Arc<Mutex<Option<i64>>>,
 ) {
     let (models, secrets) = services;
     let mut count = 0;
     if state(&worker, &agent, AgentRuntimeStatus::Observing, None, None, count, &cancellation).await.is_err() {
         return;
     }
-    let mut cursor = None;
     loop {
         if cancellation.is_cancelled() {
             return;
@@ -555,12 +560,23 @@ async fn run_tool_actor(
         let signal = opportunities.borrow_and_update().clone();
         let through = sequence(&signal.mention_seq);
         if through != 0 {
-            let after = *cursor.get_or_insert_with(|| sequence(&signal.message_seq));
+            let after = *cursor.lock().expect("委托游标锁被污染").get_or_insert_with(|| sequence(&signal.message_seq));
             let id = agent.agent_id.clone();
             let next = worker.call(move |database| database.next_tool_request(&id, after, through)).await;
+            {
+                let mut claimed = cursor.lock().expect("委托游标锁被污染");
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                // 替换任务时沿用已领取的游标，不能重做可能已经执行过的委托。
+                match &next {
+                    Ok(Some(seq)) => *claimed = Some(sequence(seq)),
+                    Ok(None) => *claimed = Some(after.max(through)),
+                    Err(_) => {}
+                }
+            }
             match next {
                 Ok(Some(seq)) => {
-                    cursor = Some(sequence(&seq));
                     let chain_id = worker.runtime_chain(seq.clone()).await.unwrap_or_else(|_| Uuid::now_v7().to_string());
                     let task = Opportunity { chain_id, reason: "tool_request", message_seq: seq.clone(), mention_seq: seq };
                     match make_decision(&agent, &worker, &models, &secrets, &task, &0.into(), &cancellation, &mut count).await {
@@ -573,7 +589,7 @@ async fn run_tool_actor(
                     }
                     continue;
                 }
-                Ok(None) => cursor = Some(after.max(through)),
+                Ok(None) => {},
                 Err(error) => {
                     report_failure(&worker, &agent, error, count, &cancellation).await;
                     return;
@@ -1171,7 +1187,9 @@ async fn run_tool_turn(
     let mut local_used = false;
     let mut repair = false;
     let mut receipt = None;
-    for attempt in 0..5 {
+    let mut retry_count = 0;
+    let mut retry_failure = None;
+    'turn: for attempt in 0..5 {
         let remaining = if attempt == 4 || (address != ToolAddress::Mention && !can_script) { 0 } else { 2_usize.saturating_sub(feedback.len() + usize::from(searched.is_some())) };
         let mut context: Value = serde_json::from_str(&base)?;
         context["script_execution"] = json!({"enabled":script_enabled,"available":remaining > 0 && !languages.is_empty(),
@@ -1194,16 +1212,51 @@ async fn run_tool_turn(
                 prompt.push_str(hint);
             }
         }
-        *count = match worker.reserve_runtime_request(agent.agent_id.clone(), DAILY_REQUEST_LIMIT).await {
-            Ok(reserved) => reserved,
-            Err(error) if error.code == ErrorCode::Backpressure && receipt.is_some() => break,
-            Err(error) => return Err(error),
-        };
-        state(worker, agent, AgentRuntimeStatus::Deciding, None, None, *count, cancellation).await?;
-        let reply = match gateway.chat_with_reasoning(model.clone(), key.clone(), system.clone(), prompt, None, cancellation.child_token()).await {
-            Ok(reply) => reply,
-            Err(error) if receipt.is_none() || cancellation.is_cancelled() => return Err(error),
-            Err(_) => break,
+        let mut retrying = false;
+        let reply = loop {
+            if cancellation.is_cancelled() {
+                return Err(AppError::new(ErrorCode::ShuttingDown, "工具委托已取消。"));
+            }
+            let reservation = if retrying {
+                reserve_tool_retry(worker, input, origin, cancellation).await
+            } else {
+                worker.reserve_runtime_request(agent.agent_id.clone(), DAILY_REQUEST_LIMIT).await
+            };
+            *count = match reservation {
+                Ok(reserved) => reserved,
+                Err(error) if error.code == ErrorCode::Backpressure && receipt.is_some() => break 'turn,
+                Err(error) => return Err(error),
+            };
+            state(worker, agent, AgentRuntimeStatus::Deciding, None, None, *count, cancellation).await?;
+            match gateway.tool_chat(model.clone(), key.clone(), system.clone(), prompt.clone(), cancellation.child_token()).await {
+                Ok(reply) => break reply,
+                Err(failure) => {
+                    let mut error = failure.error;
+                    if let Some(wait) = failure.retry_after_429 {
+                        const BACKOFF: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+                        if retry_count == BACKOFF.len() {
+                            error.message = "模型服务仍拒绝请求（HTTP 429），本次委托已自动重试 3 次。".into();
+                        } else if wait > Duration::from_secs(60) {
+                            error.message = "模型服务要求更晚再试（HTTP 429），本次委托未提前重试。".into();
+                        } else {
+                            let delay = wait.max(BACKOFF[retry_count]);
+                            tokio::select! {
+                                biased;
+                                _ = cancellation.cancelled() => return Err(AppError::new(ErrorCode::ShuttingDown, "工具委托已取消。")),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            retrying = true;
+                            retry_count += 1;
+                            continue;
+                        }
+                        retry_failure = Some(error.message.clone());
+                    }
+                    if receipt.is_none() || cancellation.is_cancelled() || error.code == ErrorCode::ShuttingDown {
+                        return Err(error);
+                    }
+                    break 'turn;
+                }
+            }
         };
         let Ok(mut output) = decision::parse(&reply.text, input) else {
             if repair { break; }
@@ -1304,9 +1357,40 @@ async fn run_tool_turn(
     }
     let fallback = receipt.map_or_else(
         || decision::tool_clarification().into(),
-        |result| format!("{}\n暂未得到对原委托的完整答复。", result.chars().take(3000).collect::<String>()),
+        |result| {
+            let detail = retry_failure.as_deref().unwrap_or("暂未得到对原委托的完整答复。");
+            format!("{}\n{detail}", result.chars().take(3000).collect::<String>())
+        },
     );
     decision::host_answer(input, fallback)
+}
+
+async fn reserve_tool_retry(
+    worker: &DbWorker,
+    input: &crate::storage::runtime::RuntimeInput,
+    origin: &DecimalString,
+    cancellation: &CancellationToken,
+) -> AppResult<u32> {
+    let id = input.agent.agent_id.clone();
+    let origin = origin.clone();
+    let revision = input.agent.revision.clone();
+    let epoch = input.snapshot.room.content_epoch.clone();
+    let credential_ref = input.credential_ref.clone();
+    let experience_revision = input.experience_revision.clone();
+    let cancellation = cancellation.clone();
+    worker.call(move |database| {
+        let current = database.runtime_input_for(&id, Some(origin))?;
+        if cancellation.is_cancelled() {
+            return Err(AppError::new(ErrorCode::ShuttingDown, "工具委托已取消。"));
+        }
+        if current.agent.revision != revision || current.snapshot.room.content_epoch != epoch
+            || current.credential_ref != credential_ref || current.experience_revision != experience_revision
+            || database.runtime_is_paused(&id)?
+        {
+            return Err(AppError::new(ErrorCode::ConfigConflict, "工具委托或成员配置已改变，未重试。"));
+        }
+        database.reserve_runtime_request(&id, DAILY_REQUEST_LIMIT)
+    }).await
 }
 
 async fn run_script(
@@ -1527,7 +1611,7 @@ mod tests {
         let (opportunities, receiver) = watch::channel(initialized());
         (
             Actor {
-                tool: agent.agent_type == AgentType::Tool,
+                tool_cursor: (agent.agent_type == AgentType::Tool).then(|| Arc::new(Mutex::new(None))),
                 revision: agent.revision.clone(),
                 content_epoch: 0.into(),
                 credential_ref: None,
@@ -1542,6 +1626,13 @@ mod tests {
         worker: &DbWorker,
         replies: Vec<serde_json::Value>,
     ) -> (AgentConfiguration, Arc<SecretStore>, String, std::sync::mpsc::Receiver<serde_json::Value>, std::thread::JoinHandle<()>) {
+        model_response_fixture(worker, replies.into_iter().map(|reply| ("200 OK", "", reply)).collect()).await
+    }
+
+    async fn model_response_fixture(
+        worker: &DbWorker,
+        replies: Vec<(&'static str, &'static str, serde_json::Value)>,
+    ) -> (AgentConfiguration, Arc<SecretStore>, String, std::sync::mpsc::Receiver<serde_json::Value>, std::thread::JoinHandle<()>) {
         use std::{io::{Read, Write}, net::TcpListener, thread};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1549,7 +1640,7 @@ mod tests {
         let (requests, received) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            for content in replies {
+            for (status, headers, content) in replies {
                 let mut socket = loop {
                     if let Ok((socket, _)) = listener.accept() { break socket; }
                     if std::time::Instant::now() >= deadline { return; }
@@ -1575,8 +1666,10 @@ mod tests {
                     }
                 };
                 requests.send(serde_json::from_slice::<serde_json::Value>(&bytes[start..start + length]).unwrap()).unwrap();
-                let body = serde_json::json!({"id":"local-fixture","object":"chat.completion","model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":content.to_string()},"finish_reason":"stop"}]}).to_string();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let body = if status == "200 OK" {
+                    serde_json::json!({"id":"local-fixture","object":"chat.completion","model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":content.to_string()},"finish_reason":"stop"}]}).to_string()
+                } else { content.to_string() };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).unwrap();
             }
         });
@@ -1599,6 +1692,220 @@ mod tests {
             Ok(agent)
         }).await.unwrap();
         (agent, secrets, key, received, server)
+    }
+
+    async fn configured_tool(worker: &DbWorker, mut agent: AgentConfiguration, local_tools: bool) -> AgentConfiguration {
+        agent.agent_type = AgentType::Tool;
+        agent.local_tools_enabled = Some(local_tools);
+        worker.call(move |database| Ok(database.save_agent(AgentSaveRequest {
+            data_generation_id: "actor-tests".into(), client_request_id: Uuid::now_v7().to_string(),
+            expected_revision: Some(agent.revision.clone()), configuration: agent,
+        })?.0)).await.unwrap()
+    }
+
+    async fn tool_mention(worker: &DbWorker, agent: &AgentConfiguration, text: &str) -> (Opportunity, String) {
+        let sent = worker.send_message(ChatSendRequest {
+            data_generation_id: "actor-tests".into(), client_request_id: Uuid::now_v7().to_string(),
+            parts: vec![MessagePart::Text { text: text.into() }], quote_message_id: None,
+            mention_ids: vec![agent.agent_id.clone()], mention_all: false,
+        }).await.unwrap();
+        (Opportunity {
+            chain_id: Uuid::now_v7().to_string(), reason: "tool_request",
+            message_seq: sent.message_seq.clone(), mention_seq: sent.message_seq,
+        }, sent.message_id)
+    }
+
+    #[test]
+    fn tool_429_retries_the_model_step_with_the_original_tool_receipt() {
+        use serde_json::{Value, json};
+        tauri::async_runtime::block_on(async {
+            let (directory, worker, _, _) = fixture().await;
+            let answer = "已保存草稿。";
+            let (agent, secrets, key, received, server) = model_response_fixture(&worker, vec![
+                ("200 OK", "", json!({"participation":"observe","local_action":{"operation":"write_text","name":"draft.txt","text":"保留这份草稿"}})),
+                ("429 Too Many Requests", "Retry-After: 2\r\n", json!({"error":{"message":"拒绝本次请求"}})),
+                ("200 OK", "", json!({"participation":"speak","messages":[{"parts":[{"kind":"text","text":answer}]}]})),
+            ]).await;
+            let agent = configured_tool(&worker, agent, true).await;
+            let (opportunity, message_id) = tool_mention(&worker, &agent, "把草稿保存到工作区。").await;
+            let started = std::time::Instant::now();
+            let mut count = 0;
+            let result = make_decision(&agent, &worker, &Ok(Arc::new(ModelGateway::new().unwrap())), &Ok(secrets.clone()),
+                &opportunity, &0.into(), &CancellationToken::new(), &mut count).await;
+            secrets.delete(&key).unwrap();
+            let decision = result.unwrap().decision;
+            server.join().unwrap();
+            let requests: Vec<_> = received.try_iter().collect();
+            assert_eq!(count, 3);
+            assert!(started.elapsed() >= Duration::from_secs(2));
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1], requests[2]);
+            let followup: Value = serde_json::from_str(requests[2]["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(followup["tool_results"][0]["operation"], "write_text");
+            assert!(followup["tool_results"][0]["result"].as_str().unwrap().contains("已创建"));
+            assert_eq!(decision.messages[0].quote_message_id.as_deref(), Some(message_id.as_str()));
+            assert_eq!(style::body(&decision.messages[0].parts), answer);
+            assert_eq!(std::fs::read_to_string(directory.path().join("agents").join(&agent.agent_id).join("workspace/draft.txt")).unwrap(), "保留这份草稿");
+            worker.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tool_429_reports_failure_on_the_fourth_request() {
+        tauri::async_runtime::block_on(async {
+            let (_directory, worker, _, _) = fixture().await;
+            let reply = ("429 Too Many Requests", "", serde_json::json!({"error":{"message":"不应回显的响应体"}}));
+            let (agent, secrets, key, received, server) = model_response_fixture(&worker, vec![reply; 4]).await;
+            let agent = configured_tool(&worker, agent, false).await;
+            let (opportunity, _) = tool_mention(&worker, &agent, "帮我解释这条配置。").await;
+            let mut count = 0;
+            let result = make_decision(&agent, &worker, &Ok(Arc::new(ModelGateway::new().unwrap())), &Ok(secrets.clone()),
+                &opportunity, &0.into(), &CancellationToken::new(), &mut count).await;
+            secrets.delete(&key).unwrap();
+            let error = result.err().expect("第 4 次 429 必须上报");
+            assert_eq!(error.code, ErrorCode::Backpressure);
+            assert!(error.message.contains("已自动重试 3 次"));
+            assert!(!error.message.contains("不应回显"));
+            assert_eq!(count, 4);
+            server.join().unwrap();
+            let requests: Vec<_> = received.try_iter().collect();
+            assert_eq!(requests.len(), 4);
+            assert!(requests.windows(2).all(|pair| pair[0] == pair[1]));
+            worker.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tool_retry_stops_for_long_server_wait_auth_or_local_budget() {
+        tauri::async_runtime::block_on(async {
+            for (status, headers, prefill, expected, detail) in [
+                ("429 Too Many Requests", "Retry-After: 120\r\n", 0, ErrorCode::Backpressure, "未提前重试"),
+                ("401 Unauthorized", "", 0, ErrorCode::PermissionDenied, "凭据或访问权限"),
+                ("429 Too Many Requests", "", DAILY_REQUEST_LIMIT - 1, ErrorCode::Backpressure, "今日模型请求已达"),
+            ] {
+                let (_directory, worker, _, _) = fixture().await;
+                let (agent, secrets, key, received, server) = model_response_fixture(&worker,
+                    vec![(status, headers, serde_json::json!({"error":{"message":"本地测试响应"}}))]).await;
+                let agent = configured_tool(&worker, agent, false).await;
+                let (opportunity, _) = tool_mention(&worker, &agent, "帮我解释这条配置。").await;
+                if prefill > 0 {
+                    let id = agent.agent_id.clone();
+                    worker.call(move |database| {
+                        database.conn.execute("INSERT INTO runtime_request_counts(requester_id, utc_day, requests) VALUES (?1, ?2, ?3)",
+                            rusqlite::params![id, now_ms().div_euclid(86_400_000), prefill])?;
+                        Ok(())
+                    }).await.unwrap();
+                }
+                let mut count = 0;
+                let result = make_decision(&agent, &worker, &Ok(Arc::new(ModelGateway::new().unwrap())), &Ok(secrets.clone()),
+                    &opportunity, &0.into(), &CancellationToken::new(), &mut count).await;
+                secrets.delete(&key).unwrap();
+                let error = result.err().expect("不应继续请求模型");
+                assert_eq!(error.code, expected);
+                assert!(error.message.contains(detail), "{}", error.message);
+                assert_eq!(count, prefill + 1);
+                server.join().unwrap();
+                assert_eq!(received.try_iter().count(), 1);
+                worker.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    async fn wait_for_model_request(received: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match received.try_recv() {
+                    Ok(request) => return request,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(error) => panic!("模拟模型服务提前关闭：{error}"),
+                }
+            }
+        }).await.unwrap()
+    }
+
+    #[test]
+    fn tool_retry_does_not_resend_after_cancellation_recall_or_revision_change() {
+        tauri::async_runtime::block_on(async {
+            for expected in [ErrorCode::ShuttingDown, ErrorCode::ConfigConflict, ErrorCode::ConfigConflict].into_iter().enumerate() {
+                let (scenario, expected) = expected;
+                let (_directory, worker, _, _) = fixture().await;
+                let (agent, secrets, key, received, server) = model_response_fixture(&worker, vec![
+                    ("429 Too Many Requests", "", serde_json::json!({"error":{"message":"本地测试响应"}})),
+                ]).await;
+                let agent = configured_tool(&worker, agent, false).await;
+                let (opportunity, message_id) = tool_mention(&worker, &agent, "帮我解释这条配置。").await;
+                let token = CancellationToken::new();
+                let models = Ok(Arc::new(ModelGateway::new().unwrap()));
+                let secret_service = Ok(secrets.clone());
+                let mut count = 0;
+                let observed = 0.into();
+                let (result, ()) = tokio::join!(
+                    make_decision(&agent, &worker, &models, &secret_service, &opportunity, &observed, &token, &mut count),
+                    async {
+                        wait_for_model_request(&received).await;
+                        match scenario {
+                            0 => token.cancel(),
+                            1 => {
+                                worker.recall_message(ChatRecallRequest {
+                                    data_generation_id: "actor-tests".into(), client_request_id: Uuid::now_v7().to_string(), message_id,
+                                }).await.unwrap();
+                            }
+                            _ => { configured_tool(&worker, agent.clone(), true).await; }
+                        }
+                    }
+                );
+                secrets.delete(&key).unwrap();
+                assert_eq!(result.err().expect("委托失效后必须结束").code, expected);
+                assert_eq!(count, 1);
+                server.join().unwrap();
+                assert_eq!(received.try_iter().count(), 0);
+                worker.shutdown().await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn replaced_tool_actor_skips_claimed_request_but_processes_pending_request() {
+        use serde_json::{Value, json};
+        tauri::async_runtime::block_on(async {
+            let (_directory, worker, _, _) = fixture().await;
+            let (agent, secrets, key, received, server) = model_response_fixture(&worker, vec![
+                ("429 Too Many Requests", "Retry-After: 5\r\n", json!({"error":{"message":"本地测试响应"}})),
+                ("200 OK", "", json!({"participation":"speak","messages":[{"parts":[{"kind":"text","text":"已处理待办委托。"}]}]})),
+            ]).await;
+            let agent = configured_tool(&worker, agent, false).await;
+            let models = Ok(Arc::new(ModelGateway::new().unwrap()));
+            let secret_service = Ok(secrets.clone());
+            let shutdown = CancellationToken::new();
+            let mut actors = HashMap::new();
+            reconcile(&worker, &models, &secret_service, &shutdown, &mut actors, None, ReconcileTrigger::Configuration).await.unwrap();
+            let (first, _) = tool_mention(&worker, &agent, "已经领取的委托").await;
+            actors[&agent.agent_id].notify_tool(&first.mention_seq, true);
+            wait_for_model_request(&received).await;
+            let (second, second_id) = tool_mention(&worker, &agent, "尚未领取的委托").await;
+            actors[&agent.agent_id].notify_tool(&second.mention_seq, true);
+            actors[&agent.agent_id].cancellation.cancel();
+            reconcile(&worker, &models, &secret_service, &shutdown, &mut actors, None, ReconcileTrigger::ContentChanged).await.unwrap();
+            let request = wait_for_model_request(&received).await;
+            let context: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(context["request"]["text"], "尚未领取的委托");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let page = worker.list_messages(ChatListRequest { data_generation_id: "actor-tests".into(), before_seq: None,
+                        after_seq: None, around_seq: None, limit: 10 }).await.unwrap();
+                    if let Some(reply) = page.items.into_iter().find(|item| item.sender_id == agent.agent_id) {
+                        assert_eq!(reply.quote_message_id.as_deref(), Some(second_id.as_str()));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            shutdown.cancel();
+            secrets.delete(&key).unwrap();
+            server.join().unwrap();
+            assert_eq!(received.try_iter().count(), 0);
+            worker.shutdown().await.unwrap();
+        });
     }
 
     #[test]

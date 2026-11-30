@@ -4,13 +4,13 @@ use std::{
 };
 
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     image::Image,
     tray::{MouseButton, MouseButtonState, TrayIconEvent},
 };
+use tokio_util::sync::CancellationToken;
 
-use crate::domain::contracts::{InboxGetRequest, TraySyncState};
+use crate::{app::state::AppState, domain::contracts::TraySyncState};
 
 pub const POPUP_LABEL: &str = "tray_popup";
 pub const TRAY_ID: &str = "sageroom";
@@ -33,8 +33,7 @@ const ANCHOR_RADIUS: f64 = 90.0;
 struct Inner {
     flashing: bool,
     conversation_count: u32,
-    anchor: Option<PhysicalPosition<f64>>,
-    watching: bool,
+    popup: Option<CancellationToken>,
 }
 
 /// 托盘提醒状态：主窗口只推送“是否闪烁”，闪烁节奏与窗口跟随由这里统一处理。
@@ -53,34 +52,24 @@ impl TrayState {
         TraySyncState { flashing }
     }
 
-    /// 没有会话时悬停不弹面板：空列表没有可点的东西，弹出来只是遮挡。
-    fn has_conversations(&self) -> bool {
-        self.0.lock().expect("托盘状态锁被污染").conversation_count > 0
-    }
-
-    fn conversation_count(&self) -> u32 {
-        self.0.lock().expect("托盘状态锁被污染").conversation_count
-    }
-
-    fn set_anchor(&self, anchor: PhysicalPosition<f64>) {
-        self.0.lock().expect("托盘状态锁被污染").anchor = Some(anchor);
-    }
-
-    fn anchor(&self) -> Option<PhysicalPosition<f64>> {
-        self.0.lock().expect("托盘状态锁被污染").anchor
-    }
-
-    fn begin_watch(&self) -> bool {
+    fn begin_popup(&self) -> Option<CancellationToken> {
         let mut inner = self.0.lock().expect("托盘状态锁被污染");
-        if inner.watching {
-            return false;
+        if inner.conversation_count == 0 || inner.popup.is_some() {
+            return None;
         }
-        inner.watching = true;
-        true
+        let cancel = CancellationToken::new();
+        inner.popup = Some(cancel.clone());
+        Some(cancel)
     }
 
-    fn end_watch(&self) {
-        self.0.lock().expect("托盘状态锁被污染").watching = false;
+    fn cancel_popup(&self) {
+        if let Some(cancel) = &self.0.lock().expect("托盘状态锁被污染").popup {
+            cancel.cancel();
+        }
+    }
+
+    fn finish_popup(&self) {
+        self.0.lock().expect("托盘状态锁被污染").popup = None;
     }
 }
 
@@ -145,8 +134,7 @@ pub fn start_flasher(app: AppHandle) {
     });
 }
 
-/// 悬浮面板：透明无边框窗口，靠主窗口状态驱动，不抢焦点。
-pub fn install_popup(app: &AppHandle) -> tauri::Result<()> {
+fn build_popup(app: &AppHandle, script: String) -> tauri::Result<WebviewWindow> {
     WebviewWindowBuilder::new(app, POPUP_LABEL, WebviewUrl::App("index.html".into()))
         .title("Sageroom")
         .inner_size(POPUP_WIDTH, MIN_POPUP_HEIGHT)
@@ -159,8 +147,8 @@ pub fn install_popup(app: &AppHandle) -> tauri::Result<()> {
         .skip_taskbar(true)
         .focused(false)
         .visible(false)
-        .build()?;
-    Ok(())
+        .initialization_script(script)
+        .build()
 }
 
 fn cursor_inside(app: &AppHandle, window: &WebviewWindow) -> bool {
@@ -179,8 +167,8 @@ fn cursor_inside(app: &AppHandle, window: &WebviewWindow) -> bool {
         && cursor.y <= top + size.height as f64
 }
 
-fn cursor_near_anchor(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>) -> bool {
-    let (Some(anchor), Ok(cursor)) = (anchor, app.cursor_position()) else {
+fn cursor_near_anchor(app: &AppHandle, anchor: PhysicalPosition<f64>) -> bool {
+    let Ok(cursor) = app.cursor_position() else {
         return false;
     };
     let dx = cursor.x as f64 - anchor.x;
@@ -201,15 +189,8 @@ fn tray_icon_center(rect: &Rect, scale: f64) -> PhysicalPosition<f64> {
     PhysicalPosition::new(origin.x + size.width / 2.0, origin.y + size.height / 2.0)
 }
 
-pub fn show_popup(app: &AppHandle, rect: &Rect) {
-    let Some(window) = app.get_webview_window(POPUP_LABEL) else {
-        return;
-    };
-    let state = app.state::<TrayState>();
+fn show_popup(app: &AppHandle, window: &WebviewWindow, anchor: PhysicalPosition<f64>, count: u32) -> tauri::Result<()> {
     let scale = window.scale_factor().unwrap_or(1.0);
-    let anchor = tray_icon_center(rect, scale);
-    state.set_anchor(anchor);
-    let count = state.conversation_count();
     let logical_height = popup_height(count);
     let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
         // 四舍五入而非截断：高 DPI 下少 1 个物理像素也会触发滚动条。
@@ -247,80 +228,65 @@ pub fn show_popup(app: &AppHandle, rect: &Rect) {
             anchor.y - size.height as f64 - TASKBAR_GAP,
         ),
     };
-    let _ = window.set_position(PhysicalPosition::new(x, y));
-    let _ = window.show();
-    // 汇总由 Rust 直接推送：Tauri 事件可能早于前端注册监听而丢失，
-    // 因此同时把数据写进面板的全局变量并派发 DOM 事件，面板无需靠两次 IPC 才能显示内容。
-    let push_app = app.clone();
-    let popup = window.clone();
-    tauri::async_runtime::spawn(async move {
-        let Some(state) = push_app.try_state::<crate::app::state::AppState>() else { return };
-        let Ok(worker) = state.worker() else { return };
-        let generation = state.generation.clone();
-        if let Ok(summary) = worker.get_inbox(InboxGetRequest { data_generation_id: generation.clone() }).await {
-            let _ = push_app.emit("sageroom-tray-summary", &summary);
-            if let Ok(json) = serde_json::to_string(&summary) {
-                // generation 一并注入：点击会话时不再依赖可能失败的 snapshot IPC 才能拿到它。
-                let generation_json = serde_json::to_string(&generation).unwrap_or_else(|_| "\"\"".into());
-                let script = format!(
-                    "window.__TRAY_GENERATION__ = {generation_json}; window.__TRAY_SUMMARY__ = {json}; window.dispatchEvent(new CustomEvent('sageroom-tray-summary-dom', {{ detail: {json} }}))"
-                );
-                let _ = popup.eval(&script);
-            }
-        }
-    });
-    watch_popup(app.clone());
+    window.set_position(PhysicalPosition::new(x, y))?;
+    window.show()
 }
 
-fn watch_popup(app: AppHandle) {
-    if !app.state::<TrayState>().begin_watch() {
-        return;
+async fn run_popup(app: &AppHandle, rect: &Rect, cancel: CancellationToken) -> tauri::Result<()> {
+    let Some(state) = app.try_state::<AppState>() else { return Ok(()) };
+    let Ok(worker) = state.worker() else { return Ok(()) };
+    let generation = state.generation.clone();
+    let Ok((generation, summary, appearance)) = worker.call(move |database| {
+        let summary = database.get_inbox(&generation)?;
+        let appearance = crate::storage::chat::read_appearance(&database.conn)?;
+        Ok((generation, summary, appearance))
+    }).await else { return Ok(()) };
+    let count = summary.conversations.iter().filter(|item| item.unread_count > 0).count() as u32;
+    if count == 0 || cancel.is_cancelled() {
+        return Ok(());
     }
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let Some(window) = app.get_webview_window(POPUP_LABEL) else {
-                app.state::<TrayState>().end_watch();
-                return;
-            };
-            if !window.is_visible().unwrap_or(false) {
-                app.state::<TrayState>().end_watch();
-                return;
-            }
-            let anchor = app.state::<TrayState>().anchor();
-            if !cursor_inside(&app, &window) && !cursor_near_anchor(&app, anchor) {
-                let _ = window.hide();
-                app.state::<TrayState>().end_watch();
-                return;
+    // 初始化脚本在前端代码前执行，不会因首次加载尚未注册监听而丢数据。
+    let data = serde_json::json!({ "generation": generation, "summary": summary, "appearance": appearance });
+    let window = build_popup(app, format!("window.__TRAY_DATA__ = {data};"))?;
+    let anchor = tray_icon_center(rect, window.scale_factor().unwrap_or(1.0));
+    let result = if !cancel.is_cancelled() && cursor_near_anchor(app, anchor) {
+        show_popup(app, &window, anchor, count)
+    } else {
+        Ok(())
+    };
+    if result.is_ok() {
+        while window.is_visible().unwrap_or(false) {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if !cursor_inside(app, &window) && !cursor_near_anchor(app, anchor) {
+                        break;
+                    }
+                }
             }
         }
-    });
+    }
+    let destroyed = window.destroy();
+    result.and(destroyed)
 }
 
 pub fn hide_popup(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(POPUP_LABEL) {
-        let _ = window.hide();
-    }
+    app.state::<TrayState>().cancel_popup();
 }
 
 pub fn on_icon_event(app: &AppHandle, event: &TrayIconEvent) {
     match event {
-        TrayIconEvent::Enter { rect, .. } => {
-            if app.state::<TrayState>().has_conversations() {
-                show_popup(app, rect);
-            }
-        }
-        // 部分 Windows 环境只上报 Move 而不上报 Enter，这里按不可见状态兜底。
-        TrayIconEvent::Move { rect, .. } => {
-            if !app.state::<TrayState>().has_conversations() {
-                return;
-            }
-            if app
-                .get_webview_window(POPUP_LABEL)
-                .is_some_and(|window| !window.is_visible().unwrap_or(false))
-            {
-                show_popup(app, rect);
-            }
+        TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. } => {
+            let Some(cancel) = app.state::<TrayState>().begin_popup() else { return };
+            let app = app.clone();
+            let rect = *rect;
+            // WebView2 不能从 Windows 事件回调里同步创建窗口。
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = run_popup(&app, &rect, cancel).await {
+                    eprintln!("托盘面板打开或释放失败：{error}");
+                }
+                app.state::<TrayState>().finish_popup();
+            });
         }
         TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -341,13 +307,25 @@ mod tests {
     #[test]
     fn popup_stays_hidden_until_a_conversation_exists() {
         let state = TrayState::default();
-        // 默认没有会话：悬停不应弹出空面板。
-        assert!(!state.has_conversations());
+        assert!(state.begin_popup().is_none());
         state.sync(false, 1);
-        assert!(state.has_conversations());
-        // 会话被删空后立即回到不弹出。
+        assert!(state.begin_popup().is_some());
+        state.finish_popup();
         state.sync(false, 0);
-        assert!(!state.has_conversations());
+        assert!(state.begin_popup().is_none());
+    }
+
+    #[test]
+    fn popup_reservation_cancels_pending_creation_and_allows_reopening_after_destroy() {
+        let state = TrayState::default();
+        state.sync(false, 1);
+        let first = state.begin_popup().unwrap();
+        assert!(state.begin_popup().is_none());
+        state.cancel_popup();
+        assert!(first.is_cancelled());
+        assert!(state.begin_popup().is_none());
+        state.finish_popup();
+        assert!(!state.begin_popup().unwrap().is_cancelled());
     }
 
     #[test]
@@ -367,7 +345,7 @@ mod tests {
         let synced = state.sync(true, 0);
         assert!(synced.flashing);
         assert!(state.flashing());
-        assert!(!state.has_conversations());
+        assert!(state.begin_popup().is_none());
     }
 
     #[test]
