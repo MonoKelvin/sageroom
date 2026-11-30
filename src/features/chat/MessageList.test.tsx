@@ -1,5 +1,6 @@
 import type {} from "@testing-library/jest-dom/vitest"
-import { Fragment, type ComponentProps, type ReactNode } from "react"
+import { Fragment, useCallback, useImperativeHandle, useRef, type ComponentProps, type Ref } from "react"
+import type { VirtuosoHandle, VirtuosoProps } from "react-virtuoso"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ChatMessage } from "@/contracts/generated"
@@ -8,7 +9,20 @@ import { MessageList } from "./MessageList"
 import { GENERATION, USER_ID, message, page, snapshot } from "./chat.test-fixtures"
 
 vi.mock("react-virtuoso", () => ({
-  Virtuoso: ({ data, firstItemIndex, itemContent }: { data: ChatMessage[]; firstItemIndex: number; itemContent: (index: number, message: ChatMessage) => ReactNode }) => <div>{data.map((item, index) => <Fragment key={item.id}>{itemContent(firstItemIndex + index, item)}</Fragment>)}</div>,
+  Virtuoso: ({ className, data, firstItemIndex, itemContent, ref, scrollerRef }: VirtuosoProps<ChatMessage, unknown> & { ref?: Ref<Pick<VirtuosoHandle, "scrollToIndex">> }) => {
+    const scroller = useRef<HTMLDivElement>(null)
+    const attach = useCallback((node: HTMLDivElement | null) => {
+      scroller.current = node
+      scrollerRef?.(node)
+    }, [scrollerRef])
+    useImperativeHandle(ref, () => ({
+      scrollToIndex: () => {
+        const node = scroller.current!
+        node.scrollTop = node.scrollHeight - node.clientHeight
+      },
+    }), [])
+    return <div className={className} ref={attach}>{data?.map((item, index) => <Fragment key={item.id}>{itemContent?.((firstItemIndex ?? 0) + index, item, undefined)}</Fragment>)}</div>
+  },
 }))
 
 const NOW = Date.UTC(2026, 10, 23, 10, 30)
@@ -228,6 +242,31 @@ describe("消息复制", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("复制失败，请重试。")
     expect(container.querySelector(".chat-message-feedback")).toBeNull()
   })
+})
+
+it("主动发送滚到底部，不被迟到的上滚事件取消", () => {
+  const first = recent(1)
+  const props = propsFor([first])
+  const { container, update } = mount(props)
+  const scroller = container.querySelector<HTMLElement>(".chat-list-scroller")!
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 200 },
+    scrollHeight: { configurable: true, value: 600 },
+  })
+  scroller.scrollTop = 400
+  fireEvent.scroll(scroller)
+
+  scroller.scrollTop = 150
+  Object.defineProperty(scroller, "scrollHeight", { value: 680 })
+  update({ ...props, page: page([], { items: [first, recent(2)] }), scrollToBottomSignal: 1 })
+  fireEvent.scroll(scroller)
+  act(() => { vi.advanceTimersToNextFrame() })
+  expect(scroller.scrollTop).toBe(480)
+  expect(props.onAtBottomChange).not.toHaveBeenCalledWith(false)
+
+  scroller.scrollTop = 150
+  fireEvent.scroll(scroller)
+  expect(props.onAtBottomChange).toHaveBeenCalledWith(false)
 })
 
 describe("底部新消息提示", () => {

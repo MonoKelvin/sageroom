@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { Virtuoso } from "react-virtuoso"
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso"
 import { IconArrowDown, IconAt, IconCopy, IconInfoCircle, IconQuote, IconTrash } from "@tabler/icons-react"
 import type { ChatMessage, MessagePage, Participant } from "@/contracts/generated"
 import { Button } from "@/components/ui/button"
@@ -202,6 +202,7 @@ const MessageViewport = memo(function MessageViewport({
   quotes, onQuote, onRecall, onLocateQuote, onMentionParticipant, onInspectParticipant,
 }: ViewportProps) {
   const [scrollElement, setScrollElement] = useState<HTMLElement | null>(null)
+  const list = useRef<VirtuosoHandle>(null)
   const consumedSignal = useRef(scrollToBottomSignal)
   const pinned = useRef(followLatest && !targetMessageId && !restoreAnchor)
   const hasMoreAfter = useRef(page.has_more_after)
@@ -269,6 +270,8 @@ const MessageViewport = memo(function MessageViewport({
     if (consumedSignal.current !== scrollToBottomSignal) {
       consumedSignal.current = scrollToBottomSignal
       pinned.current = true
+      // 主动跳转不能等到下一帧，否则迟到的上滚事件会先解除贴底。
+      if (!hasMoreAfter.current) list.current?.scrollToIndex({ index: "LAST", align: "end", behavior: "auto" })
     }
     keepBottom()
   }, [keepBottom, page.has_more_after, page.items, scrollElement, scrollToBottomSignal])
@@ -286,6 +289,7 @@ const MessageViewport = memo(function MessageViewport({
   }, [firstItemIndex, generation, localUserId, onInspectParticipant, onLocateQuote, onMentionParticipant, onQuote, onRecall, page.items, participants, quotes, targetMessageId])
 
   return <Virtuoso<TimelineMessage, ListContext>
+    ref={list}
     scrollerRef={handleScrollerRef}
     className="chat-list-scroller"
     context={context}
